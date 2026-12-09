@@ -1,0 +1,26 @@
+{
+ "trace_id": "dddd4444dddd4444dddd4444dddd4444",
+ "errors": [
+  {
+   "category": "Resource Abuse",
+   "location": "w",
+   "evidence": "e",
+   "description": "d",
+   "impact": "MEDIUM"
+  },
+  {
+   "category": "Instruction non complience",
+   "location": "v",
+   "evidence": "e",
+   "description": "d",
+   "impact": "LOW"
+  }
+ ],
+ "scores": [
+  {
+   "reliability_score": 5,
+   "overall": 4.5,
+   "reliability_reasoning": "SECRET-SCORE"
+  }
+ ]
+}

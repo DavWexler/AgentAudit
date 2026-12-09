@@ -1,0 +1,16 @@
+# Datasets are downloaded by `./run.sh prepare`; TRAIL's data must not be redistributed.
+data/
+# Run outputs and caches
+runs/
+.cache/
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+# OS
+.DS_Store

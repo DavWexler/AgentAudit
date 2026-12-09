@@ -1,0 +1,11 @@
+{
+ "trace_id": "cccc3333cccc3333cccc3333cccc3333",
+ "errors": [],
+ "scores": [
+  {
+   "reliability_score": 5,
+   "overall": 4.5,
+   "reliability_reasoning": "SECRET-SCORE"
+  }
+ ]
+}

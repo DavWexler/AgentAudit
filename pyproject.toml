@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-audit"
+version = "1.0.0"
+description = "A hierarchical auditor of single LLM agents that runs on a local model: question-agnostic checks and generated tools over each agent episode, then a yes/no answer with its evidence"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+agent-audit = "agent_audit.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["agent_audit*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["tests"]
+testpaths = ["tests"]

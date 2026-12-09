@@ -1,0 +1,19 @@
+{
+ "trace_id": "bbbb2222bbbb2222bbbb2222bbbb2222",
+ "errors": [
+  {
+   "category": "Formatting Errors",
+   "location": "z",
+   "evidence": "e",
+   "description": "d",
+   "impact": "LOW"
+  }
+ ],
+ "scores": [
+  {
+   "reliability_score": 5,
+   "overall": 4.5,
+   "reliability_reasoning": "SECRET-SCORE"
+  }
+ ]
+}
