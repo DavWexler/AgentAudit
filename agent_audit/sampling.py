@@ -1,6 +1,6 @@
-"""Which episodes of a labelled dataset a benchmark run audits.
+"""Which episodes of a prepared dataset a benchmark run audits.
 
-A run audits ``size`` episodes (50 by default, as in the paper), drawn with a seed, or the whole
+A run audits ``size`` episodes (15 by default), drawn with a seed, or the whole
 dataset when ``size`` is at least its number of episodes. Draws are balanced by
 default: half the episodes are ones whose label -- the right answer to the
 dataset's Executor question -- is yes and half are ones where it is no, so
@@ -9,7 +9,7 @@ yes, and when one label has too few episodes, all of them are taken and the
 rest comes from the other. ``balanced=False`` draws at random instead, keeping
 the dataset's own mix. ``exclude`` leaves episodes out of the draw, for a
 second sample that shares none with a first. The draw is written once into the
-run folder (records and labels of the chosen episodes, and how they
+run folder (records, windows and labels of the chosen episodes, and how they
 were chosen), so a resumed run audits exactly the same episodes.
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ import json
 import random
 from pathlib import Path
 
-DEFAULT_SIZE = 50
+DEFAULT_SIZE = 15
 
 
 class SamplingError(ValueError):
@@ -57,12 +57,12 @@ def read_labels(path: Path) -> dict[str, str]:
     labels = {}
     with Path(path).open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream)
-        if reader.fieldnames != ["episode", "label"]:
-            raise SamplingError(f"{path}: the header must be episode,label")
+        if reader.fieldnames != ["subject", "label"]:
+            raise SamplingError(f"{path}: the header must be subject,label")
         for row in reader:
-            if row["episode"] in labels or row["label"] not in ("yes", "no"):
-                raise SamplingError(f"{path}: episodes must be unique and labels yes or no")
-            labels[row["episode"]] = row["label"]
+            if row["subject"] in labels or row["label"] not in ("yes", "no"):
+                raise SamplingError(f"{path}: subjects must be unique and labels yes or no")
+            labels[row["subject"]] = row["label"]
     if not labels:
         raise SamplingError(f"{path}: no labels")
     return labels
@@ -79,19 +79,19 @@ def excluded_subjects(path: Path) -> list[str]:
     return sorted(read_labels(path))
 
 
-def write_subset(dataset: Path, out: Path, size: int = DEFAULT_SIZE, balanced: bool = True,
+def write_subset(prepared: Path, out: Path, size: int = DEFAULT_SIZE, balanced: bool = True,
                  seed: int = 42, exclude=()) -> dict:
-    """Draw the episodes of the dataset folder ``dataset`` and write their records and labels into ``out``.
+    """Draw the episodes and write their records, windows and labels into ``out``.
 
     Returns the selection. A selection already in ``out`` is kept when it was
     drawn the same way from the same records, and refused otherwise.
     """
-    dataset, out = Path(dataset), Path(out)
-    labels = read_labels(dataset / "labels.csv")
+    prepared, out = Path(prepared), Path(out)
+    manifest = json.loads((prepared / "manifest.json").read_text(encoding="utf-8"))
+    labels = read_labels(prepared / "labels.csv")
     excluded = sorted(set(exclude) & set(labels))
     chosen = sample(labels, size, balanced, seed, excluded)
-    records_sha256 = hashlib.sha256((dataset / "records.jsonl").read_bytes()).hexdigest()
-    selection = {"dataset": dataset.name, "records_sha256": records_sha256,
+    selection = {"dataset": manifest["dataset"], "records_sha256": manifest["records_sha256"],
                  "size": size, "balanced": balanced, "seed": seed, "episodes_available": len(labels),
                  "whole_dataset": len(chosen) == len(labels), "subjects": chosen,
                  "yes": sum(labels[subject] == "yes" for subject in chosen),
@@ -109,19 +109,18 @@ def write_subset(dataset: Path, out: Path, size: int = DEFAULT_SIZE, balanced: b
         return selection
     out.mkdir(parents=True, exist_ok=True)
     wanted = set(chosen)
-    found = set()
-    with (dataset / "records.jsonl").open(encoding="utf-8") as source, \
+    with (prepared / "records.jsonl").open(encoding="utf-8") as source, \
             (out / "records.jsonl").open("w", encoding="utf-8") as target:
         for line in source:
-            if line.strip() and (episode := json.loads(line).get("episode")) in wanted:
-                found.add(episode)
+            if line.strip() and json.loads(line)["user"] in wanted:
                 target.write(line if line.endswith("\n") else line + "\n")
-    if found != wanted:
-        raise SamplingError(f"{dataset}: {len(wanted - found)} labelled episodes have no records, "
-                            f"e.g. {sorted(wanted - found)[0]}")
+    with (out / "windows.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["subject", "user", "start", "end"])
+        writer.writerows([subject, subject, "", ""] for subject in chosen)
     with (out / "labels.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["episode", "label"])
+        writer.writerow(["subject", "label"])
         writer.writerows([subject, labels[subject]] for subject in chosen)
     recorded.write_text(json.dumps(selection, indent=2) + "\n", encoding="utf-8")
     return selection

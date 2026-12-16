@@ -19,9 +19,9 @@ def labels(yes, no):
 
 
 class SampleTests(unittest.TestCase):
-    def test_the_default_is_fifty(self):
-        self.assertEqual(DEFAULT_SIZE, 50)
-        self.assertEqual(len(sample(labels(60, 60))), 50)
+    def test_the_default_is_fifteen(self):
+        self.assertEqual(DEFAULT_SIZE, 15)
+        self.assertEqual(len(sample(labels(30, 30))), 15)
 
     def test_a_size_beyond_the_dataset_takes_all_of_it(self):
         data = labels(3, 4)
@@ -80,9 +80,11 @@ class SubsetTests(unittest.TestCase):
         selection = write_subset(self.prepared, self.root / "subset", 2, balanced=True)
         self.assertEqual((selection["yes"], selection["no"], selection["whole_dataset"]), (1, 1, False))
         records = [json.loads(line) for line in (self.root / "subset" / "records.jsonl").read_text().splitlines()]
-        self.assertEqual({record["episode"] for record in records}, set(selection["subjects"]))
+        self.assertEqual({record["user"] for record in records}, set(selection["subjects"]))
         self.assertEqual(set(read_labels(self.root / "subset" / "labels.csv")), set(selection["subjects"]))
-        self.assertFalse((self.root / "subset" / "windows.csv").exists())
+        windows = (self.root / "subset" / "windows.csv").read_text().splitlines()
+        self.assertEqual(windows[0], "subject,user,start,end")
+        self.assertTrue(all(line.endswith(",,") for line in windows[1:]))
 
     def test_the_same_draw_is_reused_and_another_refused(self):
         first = write_subset(self.prepared, self.root / "subset", 3)

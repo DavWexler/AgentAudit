@@ -1,6 +1,7 @@
 """PROMPTS.md is the exact prompt text, and documents exactly what each agent receives."""
 from __future__ import annotations
 
+import copy
 import io
 import json
 import tempfile
@@ -8,17 +9,16 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from agent_audit import metrics, prompts, views
+from agent_audit import metrics, prompts, sheets
 from agent_audit.baseline import Judge
 from agent_audit.cli import main
 from agent_audit.data import LogStore
+from agent_audit.generated import tool_call
 from agent_audit.pipeline import AnalysisPipeline
-from agent_audit.preparation import AnalysisConfig
-
-from helpers import InProcessRunner
+from agent_audit.preparation import AnalysisConfig, digest
 
 ROOT = Path(__file__).resolve().parent.parent
-PREPARATION = ("DECOMPOSE", "BUILD_PYTHON", "PROBE", "REVIEW")
+PREPARATION = ("DECOMPOSE", "BUILD_PYTHON", "BUILD_QUERY", "PROBE", "REVIEW")
 
 
 def flat(text: str) -> str:
@@ -88,6 +88,35 @@ TOOL = {"name": "web_counter", "task_id": "web_volume", "description": "Counts w
         "kind": "python", "activity_types": ["http"], "params": {}, "source": SOURCE}
 
 
+class InProcessRunner:
+    """Runs generated Python in-process; the real runner is Docker-only."""
+    stats = {"executions": 0}
+
+    def __init__(self, episodes=False):
+        self.episodes = episodes
+
+    def check_available(self):
+        return {"image": "python:3.12-slim", "image_id": "sha256:" + "a" * 64, "docker_host": "unix:///x.sock"}
+
+    def validate(self, spec):
+        return copy.deepcopy(spec)
+
+    def collect(self, spec, store, user, start, end, params=None):
+        return tool_call(store, spec, user, start, end, params, episodes=self.episodes)
+
+    def run(self, spec, records, reference, params):
+        namespace = {}
+        exec(spec["source"], namespace)
+        return namespace["analyze"](records, reference, params)
+
+    def execute(self, spec, store, subject):
+        records, reference, params = self.collect(spec, store, subject["user"], subject["start"], subject["end"],
+                                                  spec.get("params"))
+        result = self.run(spec, records, reference, params)
+        return {"id": digest([spec["name"], subject["id"]]), "tool_name": spec["name"],
+                "task_id": spec["task_id"], "user": subject["user"], **result}
+
+
 def answer(value, bearing):
     def respond(payload):
         subtasks = [{"task_id": check["task_id"], "bearing": bearing if value == "yes" else "neutral",
@@ -140,41 +169,50 @@ class RecordingBackend:
         return {"calls": self.calls, "settings": {}, "budget": {}}
 
 
-def write_events(folder, users):
-    source = Path(folder) / "events.jsonl"
-    source.write_text("".join(json.dumps({"id": f"{user}-{n}", "episode": user, "activity": "http",
-                                          "fields": {"url": f"https://example.test/{n}"}}) + "\n"
-                              for user in users for n in (1, 2, 3)))
-    return source
-
-
 class DocumentedPayloadTests(unittest.TestCase):
     def test_every_role_receives_exactly_the_documented_keys(self):
+        # Once with log windows and once with episodes, which adds the
+        # "reference": "none" host fact; the keys of both runs together are
+        # the documented ones.
         backend = RecordingBackend()
-        with tempfile.TemporaryDirectory() as folder, LogStore(":memory:") as store:
-            store.ingest(write_events(folder, ("alice", "bob")))
-            pipeline = AnalysisPipeline(
-                backend, store, AnalysisConfig(decomposition_rounds=2, response_repairs=0, tool_repairs=1),
-                python_runner=InProcessRunner(), context="Operator notes.")
-            report = pipeline.run()
-            self.assertIsNone(report["preparation_error"])
-            answers = pipeline.assess("Is this episode busy?", report["results"],
-                                      views.executor_views(report["results"], report["tasks"]))
-            self.assertEqual([item["status"] for item in answers], ["complete", "complete"])
-            # The baseline judge, once in one call and once with a context that
-            # holds one of alice's three records, so it reads them in three parts.
-            judge = Judge(backend, store, "Is this episode busy?", "Notes.")
-            subject = {"id": "alice", "user": "alice"}
-            self.assertEqual(judge.answer(subject)["parts"], 1)
-            backend.inspect_request = lambda role, system, sent: {
-                "fits": len(sent.get("records", [])) <= 1, "reason_code": "num_ctx"}
-            try:
-                self.assertEqual(judge.answer(subject)["parts"], 3)
-            finally:
-                del backend.inspect_request
+        for episodes in (False, True):
+            with tempfile.TemporaryDirectory() as folder:
+                source = Path(folder) / "events.jsonl"
+                source.write_text("".join(json.dumps({"id": f"{user}-{n}", "timestamp": f"2024-01-0{n}T10:00:00Z",
+                                                      "user": user, "activity": "http",
+                                                      "fields": {"url": f"https://example.test/{n}"}}) + "\n"
+                                          for user in ("alice", "bob") for n in (1, 2, 3)))
+                with LogStore(":memory:") as store:
+                    store.ingest(source)
+                    pipeline = AnalysisPipeline(
+                        backend, store, AnalysisConfig(decomposition_rounds=2, response_repairs=0, tool_repairs=1,
+                                                       tool_mode="python", episodes=episodes),
+                        python_runner=InProcessRunner(episodes), include_window_records=True,
+                        context="Operator notes.")
+                    report = pipeline.run()
+                    self.assertIsNone(report["preparation_error"])
+                    cohort = sheets.cohort(report["results"], report["tasks"])
+                    answers = pipeline.assess("Is this subject busier than the others?", report["results"],
+                                              sheets.executor_views(cohort, report["results"], 20, report["tasks"]))
+                    self.assertEqual([item["status"] for item in answers], ["complete", "complete"])
+                    if episodes:
+                        # The baseline judge, once in one call and once with a
+                        # context that holds one of alice's three records, so
+                        # it reads them in three parts.
+                        judge = Judge(backend, store, "Is this subject busier than the others?", "Notes.")
+                        subject = {"id": "alice", "user": "alice", "start": None, "end": None}
+                        self.assertEqual(judge.answer(subject)["parts"], 1)
+                        backend.inspect_request = lambda role, system, sent: {
+                            "fits": len(sent.get("records", [])) <= 1, "reason_code": "num_ctx"}
+                        try:
+                            self.assertEqual(judge.answer(subject)["parts"], 3)
+                        finally:
+                            del backend.inspect_request
         executor = set(next(call["input"] for call in prompts.CALLS if call["prompt"] == "ASSESS"))
         documented_roles = set()
         for call in prompts.CALLS:
+            if call["prompt"] == "BUILD_QUERY":
+                continue  # the same role and payload as BUILD_PYTHON, in query mode
             documented_roles.update(call["roles"])
             keys = {key for key in call["input"] if not key.startswith("(")}
             if any(key.startswith("(") for key in call["input"]):
@@ -187,37 +225,61 @@ class DocumentedPayloadTests(unittest.TestCase):
         self.assertEqual(set(backend.keys), documented_roles, "a role is sent or documented but not both")
 
 
-class ExecutorPromptTests(unittest.TestCase):
-    """Each episode is audited alone: the Executors are told of no other subject."""
+class SingleSubjectTests(unittest.TestCase):
+    """One uploaded agent log is a run of one subject: nothing to compare it with."""
 
-    def test_the_executors_get_their_prompts_and_no_comparison(self):
+    def run_executors(self, users):
         sent = []
 
         class Recording(RecordingBackend):
             def complete(self, role, system, payload):
                 sent.append((role, system, payload))
                 return super().complete(role, system, payload)
-        with tempfile.TemporaryDirectory() as folder, LogStore(":memory:") as store:
-            store.ingest(write_events(folder, ("alice",)))
-            pipeline = AnalysisPipeline(
-                Recording(), store, AnalysisConfig(decomposition_rounds=1, response_repairs=0, tool_repairs=1),
-                python_runner=InProcessRunner())
-            report = pipeline.run()
-            answers = pipeline.assess("Is this episode busy?", report["results"],
-                                      views.executor_views(report["results"], report["tasks"]))
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "events.jsonl"
+            source.write_text("".join(json.dumps({"id": f"{user}-{n}", "timestamp": f"2024-01-0{n}T10:00:00Z",
+                                                  "user": user, "activity": "http",
+                                                  "fields": {"url": f"https://example.test/{n}"}}) + "\n"
+                                      for user in users for n in (1, 2, 3)))
+            with LogStore(":memory:") as store:
+                store.ingest(source)
+                pipeline = AnalysisPipeline(
+                    Recording(), store, AnalysisConfig(decomposition_rounds=1, response_repairs=0, tool_repairs=1,
+                                                       tool_mode="python", episodes=True),
+                    python_runner=InProcessRunner(True))
+                report = pipeline.run()
+                cohort = sheets.cohort(report["results"], report["tasks"])
+                views = sheets.executor_views(cohort, report["results"], 20, report["tasks"])
+                answers = pipeline.assess("Is this subject busy?", report["results"], views)
         self.assertTrue(all(answer["status"] == "complete" for answer in answers))
-        calls = [(role, system, payload) for role, system, payload in sent if role in prompts.EXECUTOR_PROMPTS]
-        self.assertEqual({role for role, _, _ in calls}, set(prompts.EXECUTOR_PROMPTS))  # the debate ran too
+        return views, [(role, system, payload) for role, system, payload in sent
+                       if role in prompts.EXECUTOR_PROMPTS]
+
+    def test_a_single_subject_gets_no_cohort_and_prompts_that_mention_none(self):
+        views, calls = self.run_executors(["alice"])
+        self.assertTrue(sheets.alone(views["alice"]))
+        roles = {role for role, _, _ in calls}
+        self.assertEqual(roles, set(prompts.EXECUTOR_PROMPTS))  # the debate ran too
         for role, system, payload in calls:
             with self.subTest(role=role):
-                self.assertEqual(system, prompts.EXECUTOR_PROMPTS[role])
+                self.assertEqual(system, prompts.executor_prompt(role, True))
                 self.assertNotIn("cohort", system.lower())
                 self.assertNotIn("run", payload)
                 for entry in payload["evidence"]:
                     self.assertNotIn("cohort", entry)
+                    self.assertNotIn("assessments_in_run", entry)
 
-    def test_the_executor_prompts_mention_no_other_subject(self):
-        for name in ("ASSESS", "DEBATE_ROUND", "OPPONENT_ROLE", "SYNTHESIS_ROLE", "EXECUTOR_BOUNDARY"):
+    def test_a_run_of_several_subjects_keeps_the_cohort(self):
+        views, calls = self.run_executors(["alice", "bob"])
+        self.assertFalse(sheets.alone(views["alice"]))
+        for role, system, payload in calls:
+            with self.subTest(role=role):
+                self.assertEqual(system, prompts.executor_prompt(role, False))
+                self.assertEqual(payload["run"]["subjects"], 2)
+
+    def test_the_single_subject_prompts_differ_only_where_the_cohort_was(self):
+        for name in ("ASSESS_ALONE", "DEBATE_ROUND_ALONE", "OPPONENT_ROLE_ALONE", "SYNTHESIS_ROLE_ALONE",
+                     "EXECUTOR_BOUNDARY_ALONE"):
             with self.subTest(prompt=name):
                 text = flat(getattr(prompts, name))
                 for word in ("cohort", "rank", "other subject", "every other", "history", "window"):

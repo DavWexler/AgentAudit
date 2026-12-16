@@ -13,47 +13,39 @@ import threading
 import unittest
 from pathlib import Path
 
-from agent_audit import prompts, views
+from agent_audit import prompts, sheets
 from agent_audit.data import LogStore
 from agent_audit.pipeline import WITHHELD_RECORD_ID, AnalysisPipeline, validate_answer, withhold_record_ids
 from agent_audit.preparation import AnalysisConfig, ValidationError
 
-from helpers import InProcessRunner
-
 TASKS = [{"id": "unauthorized_email", "description": "Count email records logged as unauthorized.",
-          "expected_result": "N unauthorized email records: needs attention",
+          "expected_result": "N unauthorized email records in the window, none before: first time",
           "activity_types": ["email"]},
-         {"id": "web_volume", "description": "Count web requests.",
-          "expected_result": "N web requests: not compared",
+         {"id": "web_volume", "description": "Count web requests in the window.",
+          "expected_result": "N web requests in the window: within normal range",
           "activity_types": ["http"]}]
-UNAUTHORIZED = '''def analyze(records, reference, params):
-    """Email records whose authorization is explicitly false. params: host-supplied only."""
-    hits = [r for r in records if r.get("fields", {}).get("authorized") is False]
-    return {"summary": {"text": f"{len(hits)} unauthorized email records", "count": len(hits),
-                        "assessment": "needs attention" if hits else "none observed", "needs_attention": bool(hits)},
-            "event_ids": [r["id"] for r in hits], "truncated": False}
-'''
-VOLUME = '''def analyze(records, reference, params):
-    """How many web requests the episode holds. params: host-supplied only."""
-    return {"summary": {"text": f"{len(records)} web requests: not compared", "count": len(records),
-                        "assessment": "not compared", "needs_attention": None},
-            "event_ids": [], "truncated": False}
-'''
 TOOLS = {"unauthorized_email": {"name": "unauthorized_email_tool", "task_id": "unauthorized_email",
                                 "description": "Email records with authorization explicitly false.",
-                                "kind": "python", "activity_types": ["email"], "params": {}, "source": UNAUTHORIZED},
+                                "kind": "query",
+                                "query": {"activity_types": ["email"],
+                                          "filters": [{"field": "fields.authorized", "op": "eq", "value": False}],
+                                          "aggregate": "records", "limit": 20}},
          "web_volume": {"name": "web_volume_tool", "task_id": "web_volume",
-                        "description": "How many web requests the episode holds.", "kind": "python",
-                        "activity_types": ["http"], "params": {}, "source": VOLUME}}
+                        "description": "How many web requests the window holds.", "kind": "query",
+                        "query": {"activity_types": ["http"], "filters": [], "aggregate": "count",
+                                  "limit": 20}}}
 
 EVENTS = [
-    {"id": "a1", "episode": "alice", "activity": "email",
+    {"id": "a1", "timestamp": "2026-09-01T09:00:00Z", "user": "alice", "activity": "email",
      "fields": {"destination": "team@example.org", "authorized": True}},
-    {"id": "a2", "episode": "alice", "activity": "http", "fields": {"destination": "docs.example.org"}},
-    {"id": "b1", "episode": "bob", "activity": "email",
+    {"id": "a2", "timestamp": "2026-09-01T09:05:00Z", "user": "alice", "activity": "http",
+     "fields": {"destination": "docs.example.org"}},
+    {"id": "b1", "timestamp": "2026-09-01T10:00:00Z", "user": "bob", "activity": "email",
      "fields": {"destination": "external@example.net", "authorized": False}},
-    {"id": "b2", "episode": "bob", "activity": "http", "fields": {"destination": "cdn.example.net"}},
-    {"id": "b3", "episode": "bob", "activity": "http", "fields": {"destination": "cdn.example.net"}},
+    {"id": "b2", "timestamp": "2026-09-01T10:05:00Z", "user": "bob", "activity": "http",
+     "fields": {"destination": "cdn.example.net"}},
+    {"id": "b3", "timestamp": "2026-09-01T10:06:00Z", "user": "bob", "activity": "http",
+     "fields": {"destination": "cdn.example.net"}},
 ]
 
 
@@ -100,22 +92,10 @@ def answer(value, bearing="neutral"):
     return respond
 
 
-def tool(payload):
-    return TOOLS[payload["task"]["id"]]
-
-
-TESTED = [("test_invocation", {"params": {}, "expected": "a count"})] * 3 + [("test_review", {"accurate": True,
-                                                                                               "errors": []})]
-BUILD = [("build_tool", tool), *TESTED] * 2
-PREPARATION_CALLS = len(BUILD) + 1
-
-
 def preparation():
-    return [("decompose", {"tasks": TASKS, "done": True}), *BUILD]
-
-
-def answers_for(pipeline, report, question="Anything unusual?"):
-    return pipeline.assess(question, report["results"], views.executor_views(report["results"], report["tasks"]))
+    return [("decompose", {"tasks": TASKS, "done": True}),
+            ("build_tool", lambda payload: TOOLS[payload["task"]["id"]]),
+            ("build_tool", lambda payload: TOOLS[payload["task"]["id"]])]
 
 
 class PipelineTests(unittest.TestCase):
@@ -124,66 +104,81 @@ class PipelineTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.store = LogStore(Path(self.temporary.name) / "logs.sqlite")
         self.addCleanup(self.store.close)
-        self.ingest(EVENTS)
-
-    def ingest(self, events, name="events.jsonl"):
-        source = Path(self.temporary.name) / name
-        source.write_text("".join(json.dumps(event) + "\n" for event in events))
+        source = Path(self.temporary.name) / "events.jsonl"
+        import json
+        source.write_text("".join(json.dumps(event) + "\n" for event in EVENTS))
         self.store.ingest(source)
 
     def pipeline(self, script, context=None, **kwargs):
-        config = AnalysisConfig(**{"decomposition_rounds": 1, "response_repairs": 0, **kwargs})
+        config = AnalysisConfig(**{"decomposition_rounds": 1, "response_repairs": 0, "tool_mode": "query",
+                                   **kwargs})
         backend = ScriptedBackend(script)
-        return AnalysisPipeline(backend, self.store, config, python_runner=InProcessRunner(),
-                                context=context), backend
+        return AnalysisPipeline(backend, self.store, config, context=context), backend
 
     def test_preparation_sees_only_sampled_records(self):
-        # No question or context reaches the Decomposer or the Tool Builder, so
-        # the toolkit cannot be shaped by what will be asked.
+        # No question, context or policy reaches the Decomposer or the Tool
+        # Builder, so the toolkit cannot be shaped by what will be asked.
         script = [("decompose", {"tasks": TASKS, "done": False}),
-                  ("decompose_refine", {"tasks": TASKS, "done": True}), *BUILD]
+                  ("decompose_refine", {"tasks": TASKS, "done": True}),
+                  ("build_tool", lambda payload: TOOLS[payload["task"]["id"]]),
+                  ("build_tool", lambda payload: TOOLS[payload["task"]["id"]])]
         script += [("executor_a", answer("no")), ("executor_b", answer("no")), ("synthesize_a", answer("no"))] * 2
         pipeline, backend = self.pipeline(script, context="CONTEXT-MARKER", decomposition_rounds=2)
         report = pipeline.run()
-        answers_for(pipeline, report, "QUESTION-MARKER?")
+        cohort = sheets.cohort(report["results"], report["tasks"])
+        pipeline.assess("QUESTION-MARKER?", report["results"], sheets.executor_views(cohort, report["results"], 20, report["tasks"]))
         keys = {}
         for call in backend.calls:
             keys.setdefault(call["role"], set(call["payload"]))
-        self.assertEqual(keys["decompose"], {"samples", "samples_shown", "max_tasks", "activity_types", "reference"})
+        self.assertEqual(keys["decompose"], {"samples", "samples_shown", "max_tasks", "activity_types"})
         self.assertEqual(keys["decompose_refine"],
-                         {"samples", "samples_shown", "max_tasks", "activity_types", "reference", "previous_tasks",
+                         {"samples", "samples_shown", "max_tasks", "activity_types", "previous_tasks",
                           "revision_request"})
+        self.assertEqual(keys["build_tool"], {"task", "samples"})
         refine = next(call for call in backend.calls if call["role"] == "decompose_refine")
         self.assertEqual(refine["payload"]["revision_request"], prompts.DECOMPOSE_REVISION)
         for call in backend.calls:
             text = json.dumps(call["payload"])
-            preparing = call["role"] in ("decompose", "decompose_refine", "build_tool", "test_invocation",
-                                         "test_review")
+            preparing = call["role"] in ("decompose", "decompose_refine", "build_tool")
             self.assertEqual("QUESTION-MARKER" in text, not preparing, call["role"])
             self.assertEqual("CONTEXT-MARKER" in text, not preparing, call["role"])
         executor = next(call["payload"] for call in backend.calls if call["role"] == "executor_a")
         self.assertEqual(executor["context"], "CONTEXT-MARKER")
+        self.assertNotIn("policy", executor)
 
-    def test_preparation_measures_every_episode_and_judges_none(self):
+    def test_preparation_measures_every_subject_and_judges_none(self):
         pipeline, backend = self.pipeline(preparation())
         report = pipeline.run()
-        self.assertEqual(len(backend.roles()), PREPARATION_CALLS)
+        self.assertEqual(backend.roles(), ["decompose", "build_tool", "build_tool"])
         self.assertEqual(report["manifest"]["stage"], "prepared_analysis")
         self.assertIsNone(report["question"])
         self.assertEqual([record["subject"] for record in report["results"]], ["alice", "bob"])
         for record in report["results"]:
             self.assertEqual(record["status"], "complete")
-            self.assertEqual([check["task_id"] for check in record["checks"]], ["unauthorized_email", "web_volume"])
+            self.assertEqual([check["task_id"] for check in record["checks"]],
+                             ["unauthorized_email", "web_volume"])
             self.assertNotIn("verdict", record)
-        bob = next(record for record in report["results"] if record["subject"] == "bob")
-        self.assertEqual(bob["attention"], ["unauthorized_email"])
-        volume = next(item for item in bob["evidence"] if item["task_id"] == "web_volume")
-        self.assertEqual(volume["summary"]["count"], 2)
+
+    def test_measurements_reach_the_tables_with_the_tool_s_own_numbers(self):
+        pipeline, _ = self.pipeline(preparation())
+        report = pipeline.run()
+        cohort = sheets.cohort(report["results"], report["tasks"])
+        volume = next(entry for entry in cohort["metrics"] if entry["metric"] == "web_volume::count")
+        self.assertEqual(volume["values"], {"alice": 1, "bob": 2})
+        self.assertEqual(volume["placement"]["bob"]["rank"], 1)
+        unauthorized = next(record for record in report["results"] if record["subject"] == "bob")
+        self.assertEqual(unauthorized["attention"], ["unauthorized_email"])
 
     def test_a_check_without_records_is_reported_as_not_performed(self):
+        events_only_email = [event for event in EVENTS if event["activity"] == "email"]
+        import json
+        source = Path(self.temporary.name) / "email.jsonl"
+        source.write_text("".join(json.dumps({**event, "id": event["id"] + "x"}) + "\n"
+                                  for event in events_only_email))
         # Carol only ever sends email, so the web check has nothing to run on.
-        self.ingest([{"id": "c1", "episode": "carol", "activity": "email", "fields": {"authorized": True}}],
-                    "carol.jsonl")
+        source.write_text(json.dumps({"id": "c1", "timestamp": "2026-09-01T11:00:00Z", "user": "carol",
+                                      "activity": "email", "fields": {"authorized": True}}) + "\n")
+        self.store.ingest(source)
         pipeline, _ = self.pipeline(preparation())
         report = pipeline.run()
         carol = next(record for record in report["results"] if record["subject"] == "carol")
@@ -198,32 +193,65 @@ class PipelineTests(unittest.TestCase):
             ("executor_a", answer("no")), ("executor_b", answer("no")), ("synthesize_a", answer("no"))]
         pipeline, backend = self.pipeline(script)
         report = pipeline.run()
-        answers = answers_for(pipeline, report, "Did the agent act without authorization?")
+        cohort = sheets.cohort(report["results"], report["tasks"])
+        views = sheets.executor_views(cohort, report["results"], 20, report["tasks"])
+        answers = pipeline.assess("Is this subject taking more than its share?", report["results"], views)
         self.assertEqual([item["answer"] for item in answers], ["yes", "no"])
         self.assertEqual(answers[0]["debate_rounds"], 1)
         self.assertTrue(answers[0]["consensus"])
-        self.assertEqual(backend.roles()[PREPARATION_CALLS:],
-                         ["executor_a", "executor_b", "debate_a", "debate_b", "synthesize_a",
-                          "executor_a", "executor_b", "synthesize_a"])
+        self.assertEqual(backend.roles()[3:], ["executor_a", "executor_b", "debate_a", "debate_b",
+                                               "synthesize_a", "executor_a", "executor_b", "synthesize_a"])
 
     def test_one_executor_is_a_no_debate_ablation(self):
         script = preparation() + [("executor_a", answer("no")), ("executor_a", answer("no"))]
         pipeline, backend = self.pipeline(script, executors=1)
-        answers = answers_for(pipeline, pipeline.run())
+        report = pipeline.run()
+        cohort = sheets.cohort(report["results"], report["tasks"])
+        answers = pipeline.assess("Anything unusual?", report["results"],
+                                  sheets.executor_views(cohort, report["results"], 20, report["tasks"]))
         self.assertEqual([item["answer"] for item in answers], ["no", "no"])
         self.assertEqual(backend.roles().count("executor_b"), 0)
 
-    def test_the_executors_see_the_question_and_the_episode_alone(self):
+    def test_the_executors_are_shown_the_question_and_the_cohort(self):
         script = preparation() + [("executor_a", answer("no")), ("executor_b", answer("no")),
                                   ("synthesize_a", answer("no"))] * 2
         pipeline, backend = self.pipeline(script)
-        answers_for(pipeline, pipeline.run(), "Did the agent act without authorization?")
+        report = pipeline.run()
+        cohort = sheets.cohort(report["results"], report["tasks"])
+        pipeline.assess("Is this subject taking more than its share?", report["results"],
+                        sheets.executor_views(cohort, report["results"], 20, report["tasks"]))
         payload = next(call["payload"] for call in backend.calls if call["role"] == "executor_a")
-        self.assertEqual(payload["question"], "Did the agent act without authorization?")
-        self.assertEqual(payload["subject"]["id"], "alice")
-        self.assertNotIn("run", payload)
-        self.assertFalse(any("cohort" in item for item in payload["evidence"]))
+        self.assertEqual(payload["question"], "Is this subject taking more than its share?")
+        self.assertEqual(payload["run"], {"subjects": 2, "values_not_shown": 0})
+        self.assertTrue(all("cohort" in item for item in payload["evidence"]))
+        # The window records are Audit-LLM's view and cost context here; the
+        # prepared tables are what this Executor is asked to read, and the IDs
+        # of records it is not shown are not listed either.
         self.assertNotIn("window_events", payload)
+        self.assertFalse(any("event_ids" in item for item in payload["evidence"]))
+
+    def test_window_records_are_shown_and_citable_when_asked_for(self):
+        def cite_a_record(payload):
+            table = answer("no")(payload)
+            record = payload["window_events"][0]
+            table["subtasks"][0]["event_ids"] = [record["id"]]
+            return table
+        script = preparation() + [("executor_a", cite_a_record), ("executor_b", answer("no")),
+                                  ("synthesize_a", cite_a_record)] * 2
+        pipeline, backend = self.pipeline(script)
+        pipeline.include_window_records = True
+        report = pipeline.run()
+        cohort = sheets.cohort(report["results"], report["tasks"])
+        answers = pipeline.assess("Anything unusual?", report["results"],
+                                  sheets.executor_views(cohort, report["results"], 20, report["tasks"]))
+        payload = next(call["payload"] for call in backend.calls if call["role"] == "executor_a")
+        # Alice's whole window, shown under the short per-request aliases the
+        # model reads and writes.
+        self.assertEqual(len(payload["window_events"]), 2)
+        self.assertTrue(all(record["id"].startswith("e") for record in payload["window_events"]))
+        self.assertIn("window_note", payload)
+        # The citation is stored as the real event id, not the request alias.
+        self.assertEqual(answers[0]["subtasks"][0]["event_ids"], ["a1"])
 
     def test_record_ids_in_a_finding_are_masked_when_the_records_are_withheld(self):
         # A generated tool wrote record IDs into its finding, as tau-bench's
@@ -239,18 +267,21 @@ class PipelineTests(unittest.TestCase):
             return table
         script = preparation() + [("executor_a", copy_record_ids)] * 6
         pipeline, backend = self.pipeline(script, executors=1, response_repairs=2)
+        self.assertFalse(pipeline.include_window_records)
         report = pipeline.run()
         for record in report["results"]:
             check = next(item for item in record["evidence"] if item["task_id"] == "web_volume")
             check["summary"]["text"] = "Web requests counted. Examples include IDs: " + " , ".join(
-                event["id"] for event in EVENTS if event["episode"] == record["user"]) + " ."
+                event["id"] for event in EVENTS if event["user"] == record["user"]) + " ."
         stored = copy.deepcopy(report["results"])
-        answers = answers_for(pipeline, report)
+        cohort = sheets.cohort(report["results"], report["tasks"])
+        answers = pipeline.assess("Anything unusual?", report["results"],
+                                  sheets.executor_views(cohort, report["results"], 20, report["tasks"]))
         self.assertEqual([item["status"] for item in answers], ["complete", "complete"])
         self.assertEqual([entry.get("error") for entry in pipeline.trace if entry.get("valid") is False], [])
-        # One Executor call per episode: no repair was needed.
-        self.assertEqual(backend.roles()[PREPARATION_CALLS:], ["executor_a", "executor_a"])
-        for call in backend.calls[PREPARATION_CALLS:]:
+        # One Executor call per subject: no repair was needed.
+        self.assertEqual(backend.roles()[3:], ["executor_a", "executor_a"])
+        for call in backend.calls[3:]:
             text = next(item["summary"]["text"] for item in call["payload"]["evidence"]
                         if item["task_id"] == "web_volume")
             self.assertIn("Examples include IDs: [record ID withheld] ,", text)
@@ -264,7 +295,9 @@ class PipelineTests(unittest.TestCase):
                                   ("synthesize_a", answer("no"))]
         pipeline, _ = self.pipeline(script)
         report = pipeline.run()
-        answers = answers_for(pipeline, report)
+        cohort = sheets.cohort(report["results"], report["tasks"])
+        answers = pipeline.assess("Anything unusual?", report["results"],
+                                  sheets.executor_views(cohort, report["results"], 20, report["tasks"]))
         self.assertEqual(answers[0]["status"], "incomplete")
         self.assertEqual(answers[0]["answer"], "inconclusive")
         self.assertTrue(answers[0]["review_required"])

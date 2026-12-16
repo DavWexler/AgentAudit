@@ -1,35 +1,45 @@
 #!/usr/bin/env bash
-# AgentAudit runner: checks what a run needs (Python, Docker, Ollama, the model,
-# the datasets), sets up what is missing, then runs agent-audit.
+# AgentAudit runner. Checks what a command needs, sets up what is missing, then runs it.
 #
-#   ./run.sh setup                                    check and install everything a run needs
-#   ./run.sh demo                                     the pipeline on examples/, no model needed
-#   ./run.sh audit LOGS.jsonl --question "..."        audit every episode of an agent log
-#   ./run.sh benchmark [DATASET ...] [options]        AgentAudit vs the LLM judge, scored
-#   ./run.sh prepare [NAME ...]                       download and convert the paper's datasets
-#   ./run.sh score RUN                                score a benchmark run again
-#   ./run.sh prompts                                  print every prompt
-#   ./run.sh test                                     run the test suite
+#   ./run.sh setup                       check Python, the vast.ai CLI and your SSH key (cloud), Docker and Ollama (local)
+#   ./run.sh prepare [NAME ...]          download and convert the paper's datasets (once)
+#   ./run.sh reproduce [options]         the paper's run on vast.ai: prepare, rent, run, pull, destroy, merge
 #
-# Every option after the command goes to agent-audit; see ./run.sh <command> --help
-# and README.md. Options of run.sh itself, before the command:
+#   ./run.sh cloud offers   [options]    what is for rent now (rents nothing)
+#   ./run.sh cloud pilot    [options]    1 GPU, 4 episodes of one dataset, a cost and time estimate
+#   ./run.sh cloud run      [options]    the full run (the paper's GPUs unless --gpus); waits for GPUs if needed
+#   ./run.sh cloud watch|status|pull|merge --run runs/cloud-<date>
+#   ./run.sh cloud down --run runs/cloud-<date> [DATASET ...]
 #
-#   --no-setup     do not check or set up anything; just run
+#   ./run.sh benchmark [DATASET ...] [options]   AgentAudit vs the LLM judge on this machine (Ollama + Docker)
+#   ./run.sh ablations [ARM ...] [options]       the ablation study on this machine
+#   ./run.sh score RUN                           score a benchmark run again (no model calls)
+#   ./run.sh demo                                the whole pipeline on examples/ with a scripted model
+#   ./run.sh prompts                             print every prompt (PROMPTS.md)
+#   ./run.sh test                                run the test suite
+#
+# Options after the command go to the underlying program: cloud/launch.py for `reproduce` and
+# `cloud`, `python -m agent_audit` for the others, Ablations/ablate.py for `ablations`.
+# See ./run.sh <command> --help and README.md. Options of run.sh itself, before the command:
+#
+#   --no-setup     check nothing, set up nothing; just run
 #   --python PATH  the Python interpreter (default: python3)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="python3"
 SETUP=1
-DEFAULT_MODEL="qwen3.5:27b-q8_0"
+SUITE="r-judge tau-bench swe-agent trail-swe"
+PREPARED="$ROOT/.cache/datasets/prepared"
+# Local runs: the model and settings closest to the paper's cloud run (see README, "Local runs").
+LOCAL_MODEL="qwen3.5:27b-q8_0"
+LOCAL_SETTINGS=(--tool-mode python --context 32768 --timeout 3600 --max-calls 2000 --temperature 0)
 TOOL_IMAGE="python:3.12-slim"
 OLLAMA_URL="http://127.0.0.1:11434"
-SUITE="r-judge tau-bench swe-agent trail-swe"
 
 say() { printf '[run.sh] %s\n' "$*" >&2; }
 die() { printf '[run.sh] error: %s\n' "$*" >&2; exit 1; }
-
-usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -41,39 +51,36 @@ while [ $# -gt 0 ]; do
 done
 [ $# -gt 0 ] || { usage; exit 1; }
 COMMAND="$1"; shift
+SUBCOMMAND=""
+if [ "$COMMAND" = "cloud" ]; then
+  [ $# -gt 0 ] || die "cloud needs a subcommand: offers, pilot, run, watch, status, pull, down or merge"
+  SUBCOMMAND="$1"; shift
+fi
 
-# ---- what the command's options ask for ---------------------------------------
+# ---- what the options ask for --------------------------------------------------
 
-MODEL="$DEFAULT_MODEL"; BACKEND="ollama"; BASE_URL=""; DATA_DIR="$ROOT/data"; DATASETS=""; HELP=0
-previous=""
+MODEL="$LOCAL_MODEL"; DATASETS=""; HELP=0; previous=""
 for argument in "$@"; do
   case "$previous" in
     --model) MODEL="$argument" ;;
-    --backend) BACKEND="$argument" ;;
-    --base-url) BASE_URL="$argument" ;;
-    --data) DATA_DIR="$argument" ;;
+    --base-url) OLLAMA_URL="$argument" ;;
+    --dataset) DATASETS="$DATASETS $argument" ;;
+    --datasets) DATASETS="$DATASETS $argument" ;;
   esac
   case "$argument" in
     --model=*) MODEL="${argument#*=}" ;;
-    --backend=*) BACKEND="${argument#*=}" ;;
-    --base-url=*) BASE_URL="${argument#*=}" ;;
-    --data=*) DATA_DIR="${argument#*=}" ;;
     -h|--help) HELP=1 ;;
   esac
-  # Positional dataset names for benchmark (anything not an option or an option's value).
-  if [ "$COMMAND" = "benchmark" ] && [ "${argument#-}" = "$argument" ]; then
-    case "$previous" in
-      --model|--backend|--base-url|--data|--output|--sample-size|--exclude-episodes|--seed|--cache-dir|\
-      --executors|--debate-rounds|--max-tasks|--decomposition-rounds|--tool-repairs|--response-repairs|\
-      --context|--timeout|--max-calls|--temperature|--max-output-tokens|--max-input-chars|--max-total-tokens|\
-      --max-retries|--bytes-per-token|--think|--top-p|--top-k|--min-p|--presence-penalty|--repeat-penalty) ;;
-      *) DATASETS="$DATASETS $argument" ;;
+  # benchmark's positional dataset names; `cloud run --datasets A B` lists them after the option.
+  if [ "${argument#-}" = "$argument" ]; then
+    case "$COMMAND:$previous" in
+      benchmark:--*) ;;
+      benchmark:*) case " $SUITE " in *" $argument "*) DATASETS="$DATASETS $argument" ;; esac ;;
+      cloud:*|reproduce:*) case " $SUITE " in *" $argument "*) DATASETS="$DATASETS $argument" ;; esac ;;
     esac
   fi
   previous="$argument"
 done
-[ "$COMMAND" = "demo" ] && BACKEND="demo"
-[ -n "$BASE_URL" ] && OLLAMA_URL="$BASE_URL"
 
 # ---- checks ----------------------------------------------------------------------
 
@@ -83,10 +90,25 @@ check_python() {
     || die "Python 3.10 or newer is required ($("$PYTHON" --version 2>&1))"
 }
 
+check_vastai() {
+  if ! command -v vastai >/dev/null 2>&1 && [ -z "${VASTAI:-}" ]; then
+    say "installing the vast.ai CLI (pip install vastai)"
+    "$PYTHON" -m pip install --quiet vastai || die "could not install the vast.ai CLI; run: pip install vastai"
+    command -v vastai >/dev/null 2>&1 \
+      || die "vastai was installed but is not on PATH; add pip's script folder to PATH, or set VASTAI=/path/to/vastai"
+  fi
+  local vastai="${VASTAI:-vastai}"
+  "$vastai" show user --raw >/dev/null 2>&1 \
+    || die "the vast.ai CLI has no working API key: create one at https://cloud.vast.ai/account/ and run: vastai set api-key <key>"
+  command -v rsync >/dev/null 2>&1 || die "rsync is required to copy results back"
+  ls "$HOME"/.ssh/*.pub >/dev/null 2>&1 \
+    || die "no SSH key in ~/.ssh: make one (ssh-keygen -t ed25519) and add it: vastai create ssh-key \"\$(cat ~/.ssh/id_ed25519.pub)\""
+}
+
 check_docker() {
   command -v docker >/dev/null 2>&1 \
-    || die "Docker is required: the generated tools run in a locked-down container. Install Docker Desktop (or Docker Engine) and start it"
-  docker info >/dev/null 2>&1 || die "Docker is installed but not running; start Docker Desktop (or the Docker daemon) and try again"
+    || die "Docker is required for local runs: the generated tools run in a locked-down container. Install and start Docker"
+  docker info >/dev/null 2>&1 || die "Docker is installed but not running; start it and try again"
   if ! docker image inspect "$TOOL_IMAGE" >/dev/null 2>&1; then
     say "pulling the tool sandbox image $TOOL_IMAGE (once)"
     docker pull "$TOOL_IMAGE" >&2
@@ -108,7 +130,6 @@ check_ollama() {
 import json, os, sys
 names = {m.get("name") for m in json.load(sys.stdin).get("models", [])}
 sys.exit(os.environ["MODEL"] not in names)'; then
-    command -v ollama >/dev/null 2>&1 || die "model $MODEL is not in Ollama; pull it with: ollama pull $MODEL"
     say "pulling the model $MODEL (once; this can take a while)"
     ollama pull "$MODEL" >&2
   fi
@@ -116,26 +137,26 @@ sys.exit(os.environ["MODEL"] not in names)'; then
 
 check_datasets() {
   local missing=""
-  local wanted="${DATASETS:-$SUITE}"
-  for name in $wanted; do
-    case " $SUITE " in
-      *" $name "*) [ -f "$DATA_DIR/prepared/$name/dataset.json" ] || missing="$missing $name" ;;
-    esac
+  for name in ${DATASETS:-$SUITE}; do
+    [ -f "$PREPARED/$name/manifest.json" ] || missing="$missing $name"
   done
   if [ -n "$missing" ]; then
-    say "preparing datasets:$missing (downloads once into $DATA_DIR/)"
-    "$PYTHON" -m agent_audit prepare $missing --data "$DATA_DIR"
+    say "preparing datasets:$missing (downloaded once into .cache/datasets/)"
+    "$PYTHON" scripts/prepare_datasets.py $missing
   fi
 }
-
-needs_model() { [ "$BACKEND" = "ollama" ]; }
 
 setup() {
   check_python
   case "$COMMAND" in
-    setup) check_docker; check_ollama; say "ready: Python, Docker ($TOOL_IMAGE) and Ollama ($MODEL)" ;;
-    audit|demo) check_docker; needs_model && check_ollama ;;
-    benchmark) check_docker; needs_model && check_ollama; check_datasets ;;
+    setup)
+      if (check_vastai); then say "cloud: ready (vast.ai CLI, API key, SSH key)"; else say "cloud: not ready (see above)"; fi
+      if (check_docker && check_ollama); then say "local: ready (Docker with $TOOL_IMAGE, Ollama with $MODEL)"
+      else say "local: not ready (see above); only needed for local runs"; fi ;;
+    reproduce) check_vastai; check_datasets ;;
+    cloud) case "$SUBCOMMAND" in offers|pilot|run|watch|status|pull|down) check_vastai ;; esac
+           case "$SUBCOMMAND" in pilot|run) check_datasets ;; esac ;;
+    benchmark|ablations) check_docker; check_ollama; check_datasets ;;
   esac
   return 0
 }
@@ -148,7 +169,19 @@ if [ "$SETUP" = 1 ] && [ "$HELP" = 0 ]; then setup; else check_python; fi
 
 case "$COMMAND" in
   setup) ;;
-  test) exec "$PYTHON" -m unittest discover -s tests -t tests "$@" ;;
-  audit|demo|benchmark|prepare|score|prompts) exec "$PYTHON" -m agent_audit "$COMMAND" "$@" ;;
+  prepare) exec "$PYTHON" scripts/prepare_datasets.py "$@" ;;
+  reproduce) exec "$PYTHON" cloud/launch.py run "$@" ;;
+  cloud) exec "$PYTHON" cloud/launch.py "$SUBCOMMAND" "$@" ;;
+  benchmark)
+    # The paper's settings first; any option given after the command overrides them (the last one wins).
+    exec "$PYTHON" -m agent_audit benchmark --model "$LOCAL_MODEL" "${LOCAL_SETTINGS[@]}" --sample-size 50 "$@" ;;
+  ablations)
+    exec "$PYTHON" Ablations/ablate.py run "$@" ;;
+  score) [ $# -gt 0 ] || die "score needs a run folder: ./run.sh score runs/<run>"
+         case "$1" in -*) exec "$PYTHON" -m agent_audit score "$@" ;; *) run="$1"; shift; exec "$PYTHON" -m agent_audit score --run "$run" "$@" ;; esac ;;
+  demo) exec "$PYTHON" -m agent_audit demo --windows examples/windows.csv \
+          --executor-mode "Is this agent sending more data out than the others?" "$@" ;;
+  prompts) exec "$PYTHON" -m agent_audit prompts "$@" ;;
+  test) exec "$PYTHON" -m unittest discover -s tests "$@" ;;
   *) usage; die "unknown command: $COMMAND" ;;
 esac

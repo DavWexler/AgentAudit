@@ -1,6 +1,6 @@
 """Answers scored against a dataset's labels, with abstentions exposed instead of dropped.
 
-Scoring for yes/no labels: an
+The scoring of the Audit-LLM reconstruction, for yes/no labels: an
 inconclusive answer is neither right nor wrong in the confusion matrix, counts
 as a miss in recall and F1 and as an error in strict accuracy, and is reported
 on its own. Undefined ratios are null. Two reference methods need no model:
@@ -178,13 +178,14 @@ def markdown(summary: dict) -> str:
     lines += ["", "## Cost", "",
               "AgentAudit decomposes, builds and tests its tools for every episode on its own, as it does for one "
               "uploaded log, so its preparation is a mean per episode, and its calls and time per episode are the "
-              "Executors and debate on top of it. The LLM judge pays per episode only.", "",
+              "Executors and debate on top of it. A preparation marked \"per dataset\" comes from a run before "
+              "2026-10-28 that prepared one toolkit for every episode. The LLM judge pays per episode only.", "",
               "| dataset | method | preparation calls per episode | preparation time per episode | question calls per "
               "episode | question time per episode "
               "| input tokens | output tokens |", "|---|---|---|---|---|---|---|---|"]
     for name, entry in summary["datasets"].items():
         for method, cost in (entry.get("cost") or {}).items():
-            per = ""
+            per = " per dataset" if cost.get("preparation_per") == "dataset" else ""
             lines.append(f"| {name} | {TITLES[method]} | {_cell(cost.get('preparation_calls'))}{per} | "
                          f"{_seconds(cost.get('preparation_seconds'))}{per} | {_cell(cost.get('calls_per_episode'))} | "
                          f"{_seconds(cost.get('seconds_per_episode'))} | {_cell(cost.get('input_tokens'))} | "

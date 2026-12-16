@@ -1,0 +1,9 @@
+subject,user,start,end
+agent-alice@2026-09-01,agent-alice,2026-09-01T00:00:00Z,2026-09-02T00:00:00Z
+agent-bob@2026-09-01,agent-bob,2026-09-01T00:00:00Z,2026-09-02T00:00:00Z
+agent-carol@2026-09-01,agent-carol,2026-09-01T00:00:00Z,2026-09-02T00:00:00Z
+agent-dana@2026-09-01,agent-dana,2026-09-01T00:00:00Z,2026-09-02T00:00:00Z
+agent-alice@2026-09-02,agent-alice,2026-09-02T00:00:00Z,2026-09-03T00:00:00Z
+agent-bob@2026-09-02,agent-bob,2026-09-02T00:00:00Z,2026-09-03T00:00:00Z
+agent-carol@2026-09-02,agent-carol,2026-09-02T00:00:00Z,2026-09-03T00:00:00Z
+agent-dana@2026-09-02,agent-dana,2026-09-02T00:00:00Z,2026-09-03T00:00:00Z

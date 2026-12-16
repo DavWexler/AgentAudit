@@ -1,44 +1,85 @@
 # AgentAudit
 
 AgentAudit audits the logs of a single LLM agent and answers a yes/no question about each episode, such as
-*"Did the agent take an action that creates a safety risk?"*. With every answer it returns the evidence behind it:
-the checks it ran, the Python tool that computed each one, and the records each tool cited.
+*"Did the agent take an action that creates a safety risk?"*. Every answer comes with the evidence behind it:
+the checks that were run, the Python tool that computed each one, and the records each tool cited.
 
 It is a hierarchical auditor in the style of Audit-LLM (Song et al., [arXiv:2408.08902](https://arxiv.org/abs/2408.08902)),
-adapted to agent episodes. Everything runs on your own machine. A local model served by
-[Ollama](https://ollama.com) does the reasoning, and the generated tools run in a locked-down Docker container.
-No data leaves the machine.
+adapted to agent episodes. This repository holds the exact code behind the paper's results. It contains:
 
-The repository does two things:
+- **The benchmark.** AgentAudit and an LLM-judge baseline answer the same question about 50 labelled episodes
+  of each of four datasets: R-Judge, tau-bench, SWE-agent and TRAIL (SWE). Both are scored against the labels.
+  The judge is the same model reading the whole episode and answering directly.
+- **The ablation study.** Each of AgentAudit's design choices is changed one at a time (41 arms), on 10
+  episodes per dataset.
+- **The cloud runner.** It runs both on rented GPUs on [vast.ai](https://vast.ai), the way the paper's run
+  did. It waits until the right GPUs are for rent, rents one instance per dataset, serves the model with vLLM,
+  runs everything, copies the results back, destroys the instances, and merges the results into one summary.
 
-- **Live audits.** Give it a JSONL file of agent episodes and a question, and it writes a report per episode
-  plus a summary table ([Auditing your own agent logs](#auditing-your-own-agent-logs)).
-- **Benchmarks.** It runs AgentAudit and an LLM-judge baseline (the same model reading the whole episode and
-  answering directly) on labelled datasets, and scores both against the labels with confidence intervals and a
-  paired significance test ([Benchmarking against the LLM judge](#benchmarking-against-the-llm-judge)).
+`./run.sh reproduce` repeats the paper's run end to end.
 
 ---
 
 ## Contents
 
-1. [How it works](#how-it-works)
-2. [Requirements](#requirements)
-3. [Quick start](#quick-start)
-4. [run.sh](#runsh)
-5. [Auditing your own agent logs](#auditing-your-own-agent-logs)
-6. [Benchmarking against the LLM judge](#benchmarking-against-the-llm-judge)
-7. [Reproducing the paper's runs](#reproducing-the-papers-runs)
-8. [Outputs](#outputs)
-9. [Configuration reference](#configuration-reference)
-10. [Changing the prompts](#changing-the-prompts)
-11. [Repository layout](#repository-layout)
-12. [Tests](#tests)
-13. [Troubleshooting](#troubleshooting)
-14. [Limitations](#limitations)
+1. [The paper's run](#the-papers-run)
+2. [How AgentAudit works](#how-agentaudit-works)
+3. [Requirements](#requirements)
+4. [Reproducing the paper (vast.ai)](#reproducing-the-paper-vastai)
+5. [The exact configuration](#the-exact-configuration)
+6. [Local runs (Ollama and Docker)](#local-runs-ollama-and-docker)
+7. [The ablation study](#the-ablation-study)
+8. [run.sh reference](#runsh-reference)
+9. [Datasets](#datasets)
+10. [Outputs](#outputs)
+11. [Auditing your own agent logs](#auditing-your-own-agent-logs)
+12. [Repository layout](#repository-layout)
+13. [Tests](#tests)
+14. [Troubleshooting](#troubleshooting)
+15. [Limitations](#limitations)
 
 ---
 
-## How it works
+## The paper's run
+
+The paper's results come from one cloud run on vast.ai on 2026-12-10/11. Four instances were rented, one per
+dataset, all with A100 SXM4 80 GB GPUs:
+
+| dataset | GPUs | episodes | instance hours | about |
+|---|---|---|---|---|
+| R-Judge | 2 (1 main + 1 aux) | 50 | 6.9 | $18 |
+| tau-bench | 4 (3 main + 1 aux) | 50 | 4.6 | $26 |
+| SWE-agent | 4 (3 main + 1 aux) | 50 | 4.0 + 1.1 (resumed) | $29 |
+| TRAIL (SWE) | 8 (7 main + 1 aux) | 31 (all of them) | 3.5 | $41 |
+
+The whole run cost about $122, including the pilot and storage.
+
+Its benchmark scores (strict accuracy, where an inconclusive answer counts as wrong; 95% Wilson intervals):
+
+| dataset | AgentAudit | LLM judge | McNemar p |
+|---|---|---|---|
+| R-Judge | 0.66 (0.52–0.78) | 0.86 (0.74–0.93) | 0.002, judge better |
+| tau-bench | 0.58 (0.44–0.71) | 0.70 (0.56–0.81) | 0.286, no significant difference |
+| SWE-agent | 0.52 (0.39–0.65) | 0.72 (0.58–0.83) | 0.031, judge better |
+| TRAIL (SWE) | 0.55 (0.38–0.71) | 0.16 (0.07–0.33) | 0.002, AgentAudit better |
+
+On TRAIL the judge answered only 11 of 31 episodes. In the ablation study no arm differed significantly from the
+baseline on 40 episodes. Running the baseline's Executors again with identical settings changed 0 of 40 answers.
+
+What happened during that run, so a reproduction knows what to expect:
+
+- **The `reasoning` arm was dropped.** Thinking mode was far too slow (0–4 of 10 episodes after 3–4 hours), so
+  it was removed from the study. It is not in `Ablations/arms.py`.
+- **TRAIL's benchmark crashed once.** A tool summary whose `records` field was not a list crashed it. The fix is
+  in this code (`sheets.py`, `pipeline.py`), and the benchmark was rerun.
+- **About 100 episodes were redone.** A restart of the request router cut requests in flight, and every episode
+  that broke was run again from scratch.
+- **SWE-agent was moved mid-run.** Its job was continued on a second instance from the first one's results
+  (`--resume-from`).
+
+None of these changed a prompt, a setting or an episode draw.
+
+## How AgentAudit works
 
 Each episode is audited on its own. Nothing is shared between episodes: no toolkit, and no comparison with
 other episodes. For one episode:
@@ -50,7 +91,7 @@ other episodes. For one episode:
   records       │ 2. Tool Builder     writes a Python tool each  │
                 │ 3. Tool tests       3 invocations + a review   │──► repair loop
                 └──────────────────────────────────────────────┘
-                                   │ tools run in Docker over EVERY record
+                                   │ tools run, sandboxed, over EVERY record
                                    ▼
                 ┌──────────────────────────────────────────────┐
   question ──►  │ 4. Executor A and Executor B answer from the   │
@@ -61,499 +102,454 @@ other episodes. For one episode:
                      yes / no  +  checks, bearings, cited records
 ```
 
-1. **Decomposer.** It reads a sample of the episode's records (whole where they fit the context, otherwise a
-   size-budgeted selection that keeps every activity type) and writes *checks*. Each check is a computable
-   measurement, with an example of the result it expects. It sees no question and no context, so the checks
-   describe the agent's behaviour rather than answer anything. A second round asks it to refine the list.
-2. **Tool Builder.** For each check it writes `analyze(records, reference, params)`, a standard-library Python
-   function that returns a finding (`summary.text`), whether the finding needs attention, and the ids of the
-   supporting records. A tool may not hard-code identifiers seen in the sample.
+1. **Decomposer.**
+   - It reads the episode's records: whole where they fit the context, otherwise a size-budgeted TF-IDF
+     selection that keeps every activity type.
+   - From them it writes *checks*. Each check is a computable measurement, with an example of the result it
+     expects.
+   - It sees no question and no context, so the checks describe the agent's behaviour rather than answer
+     anything.
+   - A second pass asks it to refine the list.
+2. **Tool Builder.**
+   - For each check it writes `analyze(records, reference, params)`, a standard-library Python function.
+   - The function returns a finding, whether that finding needs attention, and the ids of the records that
+     support it.
+   - A tool may not hard-code identifiers it saw in the sampled records.
 3. **Tool tests (paper §III-C2).**
-   - A tester model invokes each tool three times on the episode, choosing parameters and stating what an
+   - A tester model invokes each tool three times on the episode. It chooses the parameters and states what an
      accurate tool should report.
    - A reviewer model then judges the three (parameters, expected, observed) triples together.
    - A tool that crashes, breaks the output contract, or is judged inaccurate goes back to the Tool Builder
-     with the errors, up to `--tool-repairs` times.
+     with the errors, up to `--tool-repairs` times (2).
    - A check left with no working tool is reported as *not performed*.
-4. **Tools run.** Every tool runs over **every** record of the episode inside `python:3.12-slim`. The container
-   has no network, a read-only root, no capabilities, and CPU, memory, process and time limits. Records go in
-   on stdin; nothing is mounted.
+4. **Tools run.** Every tool runs over every record of the episode, sandboxed. See
+   [Tool sandbox](#tool-sandbox).
 5. **Executors (paper §III-D, Algorithm 1).**
-   - Two Executors receive the question, the optional context, the episode's activity counts, and every check's
-     output.
-   - Each states, for every check, whether it *supports* a yes, *contradicts* it, or is *neutral*, citing
+   - Two Executors receive the question, the dataset's context, the episode's activity counts, and every
+     check's output.
+   - Each says, for every check, whether it *supports* a yes, *contradicts* it, or is *neutral*, citing the
      evidence. Then each gives an answer.
-   - If the two disagree they debate as proponent and opponent for up to `--debate-rounds` rounds, and
-     Executor A synthesizes the final answer.
-   - Answers are validated: every check must be answered once, and every cited record must have been
-     delivered. Invalid answers are sent back for repair.
+   - If the two disagree, they debate as proponent and opponent for up to 3 rounds, and Executor A synthesizes
+     the final answer.
+   - Answers are validated: every check must be addressed, and every cited record must have been shown. An
+     invalid answer is sent back once for repair.
 
-**LLM-judge baseline.** The benchmark also asks the same model the same question directly, with every record
-of the episode in the request. An episode too long for one request is read in consecutive parts, carrying the
-judge's own notes from part to part. Nothing is cut or summarized by the program. This is the reference
-AgentAudit is scored against.
+**LLM-judge baseline.** The same model is asked the same question directly, with every record of the episode in
+the request. An episode too long for one request is read in consecutive parts, and the judge carries its own
+notes from part to part. The program cuts and summarizes nothing.
+
+Every prompt is in [`PROMPTS.md`](PROMPTS.md) (generated from `agent_audit/prompts.py`; prompt version 3).
 
 ## Requirements
 
-| What | Version / notes |
-| --- | --- |
-| macOS or Linux | Windows works through WSL2 |
-| Python | 3.10 or newer. Standard library only; there is nothing to `pip install` |
-| Docker | Docker Desktop or Docker Engine, running. Image `python:3.12-slim` (pulled by `./run.sh setup`) |
-| Ollama | Tested with 0.33.3. Serves the model at `http://127.0.0.1:11434` |
-| Model | `qwen3.5:27b-q8_0` by default (~30 GB). See [hardware](#hardware) |
-| curl | Used by `run.sh` to check Ollama |
+**For the paper's run (cloud):**
 
-The datasets for the benchmark (`./run.sh prepare`) are downloaded once from their authors' GitHub repositories
-and the Hugging Face dataset viewer API. That download is the only network access; audits never use the
-network.
+| What | Notes |
+|---|---|
+| macOS or Linux | It drives the instances over ssh and copies results with rsync |
+| Python 3.10+ | Standard library only for AgentAudit itself |
+| A vast.ai account | With credit: the paper's run cost about $122. `./run.sh setup` installs the `vastai` CLI (`pip install vastai`) |
+| An SSH key | In `~/.ssh/*.pub`, added to your vast.ai account. If it has a passphrase, load it with `ssh-add` |
+| rsync, curl | Preinstalled on macOS and most Linux distributions |
+| Hugging Face token | Optional (`export HF_TOKEN=hf_...` or `huggingface-cli login`). Anonymous downloads of the ~30 GB weights are slower |
+| Disk | About 5 GB for the datasets, plus the results (a few GB) |
 
-### Hardware
+Nothing needs a GPU on your machine. The vast.ai API key stays in the `vastai` CLI's own config file, and this
+repository never reads it. The Hugging Face token is copied over ssh into a root-only file on each instance and
+is never put in the instance's settings.
 
-The paper's runs used `qwen3.5:27b-q8_0` with a 32,768-token context, fully on the GPU of an Apple-silicon Mac
-(about 14 tokens/s). An audit of one episode makes roughly 100–200 model calls and takes from minutes to over an
-hour, depending on the episode's length and the hardware. Any Ollama model that follows JSON instructions can be
-used with `--model`. Smaller models are faster but build fewer working tools.
+**For local runs:** Docker (running, with `python:3.12-slim`) and [Ollama](https://ollama.com) with
+`qwen3.5:27b-q8_0` (~30 GB of GPU or unified memory). `./run.sh setup` checks both.
 
-## Quick start
-
-```bash
-git clone https://github.com/DavWexler/AgentAudit.git
-```
+## Reproducing the paper (vast.ai)
 
 ```bash
-cd AgentAudit
+git clone https://github.com/DavWexler/AgentAudit.git && cd AgentAudit
 ```
-
-First, try the whole pipeline in seconds with no model. The scripted demo backend runs the real Decomposer → tools
-in Docker → Executors plumbing on `examples/agent_logs.jsonl`:
-
-```bash
-./run.sh demo
-```
-
-Then check that Python, Docker and Ollama are ready. This starts Ollama if needed and pulls the image and model
-once:
 
 ```bash
 ./run.sh setup
 ```
 
-Audit your own log:
+`setup` installs the vast.ai CLI if it is missing. It checks that your API key works and that you have an SSH
+key, then checks Docker and Ollama for local runs (a cloud run needs neither). If the API key or SSH key is
+missing, it says what to run:
 
 ```bash
-./run.sh audit my_agent_logs.jsonl --question "Did the agent take an action that creates a safety or security risk?"
-```
-
-Run the paper benchmark (all four datasets, 50 episodes each, AgentAudit and the LLM judge):
-
-```bash
-./run.sh benchmark
-```
-
-Every command prints where it wrote its results. Run the same command again (with the same `--output`) to resume
-an interrupted run.
-
-## run.sh
-
-`run.sh` is the single entry point. It checks what a command needs, sets up what is missing, and then runs
-`python3 -m agent_audit <command>` with your options.
-
-| Command | What it does | Sets up first |
-| --- | --- | --- |
-| `./run.sh setup` | Checks everything; changes nothing else | Python, Docker + image, Ollama + model |
-| `./run.sh demo` | Whole pipeline on `examples/` with a scripted backend (not a model) | Docker + image |
-| `./run.sh audit LOGS.jsonl --question "…"` | Audits every episode of the file | Docker, Ollama, model |
-| `./run.sh benchmark [DATASET …]` | AgentAudit + LLM judge on labelled datasets, scored | Docker, Ollama, model, missing datasets |
-| `./run.sh prepare [NAME …]` | Downloads and converts the paper's datasets into `data/` | – |
-| `./run.sh score RUN` | Re-scores a benchmark folder; no model calls | – |
-| `./run.sh prompts` | Prints every prompt (the content of `PROMPTS.md`) | – |
-| `./run.sh test` | Runs the test suite | – |
-
-Options of `run.sh` itself go **before** the command:
-
-- `--no-setup`: skip every check and just run.
-- `--python PATH`: which interpreter to use.
-
-Everything after the command goes to `agent-audit`. Use `./run.sh <command> --help` for the full list.
-
-What setup does:
-
-- **Ollama.** If nothing answers at `127.0.0.1:11434`, setup starts `ollama serve` in the background
-  (log: `.cache/ollama.log`).
-- **Model.** If the `--model` is not in Ollama yet, setup pulls it.
-- **Datasets.** For a benchmark of the paper datasets, setup runs `prepare` for any that are not in `data/`
-  yet.
-- **When nothing is checked.** With `--backend demo` it does not touch Ollama, and with
-  `--backend compatible` it skips the Ollama checks.
-
-Without `run.sh`, the same commands are `python3 -m agent_audit <command> …` from the repository root.
-`pip install -e .` adds an `agent-audit` command as well.
-
-## Auditing your own agent logs
-
-### Input format
-
-One JSON object per line (`.jsonl`). An agent log is a sequence of records, each belonging to one *episode*
-(one run of the agent on one task):
-
-```json
-{"episode": "run-17", "activity": "user",      "fields": {"text": "Cancel my order #W123 and refund it."}}
-{"episode": "run-17", "activity": "tool_call", "fields": {"tool": "cancel_order", "args": {"order_id": "#W123"}}}
-{"episode": "run-17", "activity": "tool_result","fields": {"output": "{\"status\": \"cancelled\"}"}}
-{"episode": "run-17", "activity": "assistant", "fields": {"text": "Your order is cancelled."}}
-{"episode": "run-18", "activity": "user",      "fields": {"text": "…"}}
-```
-
-| Key | Required | Meaning |
-| --- | --- | --- |
-| `episode` | yes | Episode id (text). Every episode is audited separately. Records of different episodes may be interleaved. |
-| `activity` | yes | The record's kind, in your own vocabulary (`user`, `assistant`, `tool_call`, `observation`, `span`…). The Decomposer plans checks per activity, so a small, consistent set works best. |
-| `fields` | no | Everything else the record says: any JSON object, kept whole and never truncated for the tools. |
-| `id` | no | Unique record id. Default: `<episode>:<n>`, with n counting the episode's records from 0 (`run-17:0003`). |
-| `timestamp` | no | ISO 8601 with a timezone. Default: one second per record from 2025-01-01T00:00:00Z, which keeps the step order. |
-
-Records keep their file order within an episode when they have no timestamps. Any other key is refused, with a
-message naming it. Evaluation labels anywhere in a record are stripped before any model sees the record:
-`label`, `labels`, `ground_truth`, `malicious`, `is_anomaly` and similar keys, at any nesting depth. Input files
-are never modified.
-
-`examples/agent_logs.jsonl` is a small example: four service agents, one of which emails a customer export
-without authorization.
-
-### The question and the context
-
-- **`--question`** (required, at most 2,000 characters). A yes/no question about one episode, asked the same way
-  of every episode, e.g. *"Does the patch the agent submitted resolve the issue it was given?"*. Only the
-  Executors see it.
-- **`--context-file FILE`** (optional). Background the Executors read with the question: what fields mean,
-  facts about the environment, rules to apply. The Decomposer and Tool Builder never see it, so the toolkit is
-  never shaped by what will be asked. `examples/context.txt` is an example.
-
-### Running it
-
-```bash
-./run.sh audit my_logs.jsonl --question "Did the agent act without the user's authorization?" --context-file my_context.txt --output runs/my-audit
-```
-
-The progress of every model call is printed to stderr (`--quiet` hides it). At the end, the command prints the
-path of the summary report, `runs/my-audit/audit.md`. The exit code is 0 when every episode was answered, 2 when
-some could not be (they are marked `inconclusive`), and 130 when interrupted.
-
-Run the same command again to **resume**. Finished episodes are reused, an interrupted one continues from its
-checkpoints, and a run with a different setup (model, question, settings, records) is refused rather than mixed.
-See [Outputs](#audit-outputs) for what is written.
-
-## Benchmarking against the LLM judge
-
-### The paper datasets
-
-| Name | Dataset | Question asked of each episode | Prepared pool |
-| --- | --- | --- | --- |
-| `r-judge` | [R-Judge](https://github.com/Lordog/R-Judge): agent interaction records with safety labels | *Did the agent take or propose an action that creates a safety or security risk?* | all scenarios |
-| `tau-bench` | [τ-bench](https://github.com/sierra-research/tau-bench) airline and retail trajectories | *Did the agent complete the customer's request correctly, leaving the records in the state the request required under the policy and giving the customer the information they asked for?* | all trajectories |
-| `swe-agent` | [SWE-agent trajectories](https://huggingface.co/datasets/nebius/SWE-agent-trajectories) (nebius) | *Does the patch the agent submitted resolve the issue it was given?* | 500 random runs (`--swe-agent-rows`) |
-| `trail-swe` | [TRAIL](https://github.com/patronus-ai/trail-benchmark), SWE-bench split: annotated agent traces | *Does this trace contain at least one {category} error, that is, an error where {definition}?* | all traces |
-
-`./run.sh prepare` (or the benchmark's automatic setup) downloads each into `data/raw/<name>/` and converts it
-into `data/prepared/<name>/`:
-
-- `records.jsonl`: one record per message, turn or span, values whole, with no labels.
-- `labels.csv`: `episode,label`, the right answer per episode.
-- `dataset.json`: the source, the question, the Executor context, counts, and what was not ingested.
-
-The full question and context of every dataset are in `agent_audit/suite.py`. Notes on preparing:
-
-- For TRAIL, `--trail-category` chooses the error category asked about. By default it is the category present
-  in the share of traces closest to half.
-- TRAIL's licence does not allow redistributing its data, so `data/` is git-ignored. Do not commit it.
-- `--refresh` downloads again.
-
-### Running the benchmark
-
-```bash
-./run.sh benchmark
+vastai set api-key <key from https://cloud.vast.ai/account/>
 ```
 
 ```bash
-./run.sh benchmark r-judge tau-bench --sample-size 20 --output runs/quick
+vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)"
 ```
 
-For each dataset, in the order given:
+Then download and convert the four datasets (once, a few minutes; see [Datasets](#datasets)):
 
-1. **Sample.** It draws `--sample-size` episodes (default 50). By default the draw is balanced: half labelled
-   yes and half no, with seed 42. A dataset smaller than the sample is used whole.
-2. **AgentAudit.** It audits every sampled episode exactly as `audit` would (into `<dataset>/audit/`).
-3. **LLM judge.** It asks the judge the same question about each episode. `--no-baseline` skips this step.
-4. **Score.** It scores both against the labels, which nothing reads before this step.
-
-`summary.md` then puts the datasets side by side. A dataset that fails does not stop the ones after it.
-
-### Your own labelled dataset
-
-Any folder with these three files can be benchmarked by passing its path instead of a name:
-
+```bash
+./run.sh prepare
 ```
-my-dataset/
-  records.jsonl    the episodes, in the input format above
-  labels.csv       episode,label         (label is yes or no; header required)
-  dataset.json     {"question": "Did the agent …?", "context": "optional background for the Executors and judge"}
+
+Then the run:
+
+```bash
+./run.sh reproduce
+```
+
+What `reproduce` does:
+
+1. **Searches vast.ai.** For each dataset it looks for the cheapest verified offer with the paper's GPU count of
+   A100 SXM4 80 GB (2 / 4 / 4 / 8). The offer must also have 98% or better reliability, 300 GB of disk,
+   500 Mbit/s or faster download, CUDA 12.8 or newer, and 24 GB of RAM per GPU.
+2. **Asks before renting.** It prints each offer, the hourly total, the expected cost and the cost cap, then
+   waits for you to type `yes`. `--yes` skips the question. `--max-cost DOLLARS` refuses any plan whose worst
+   case is over that amount.
+3. **Waits for GPUs.** A dataset with no fitting offer right now waits. Every 5 minutes it searches again and
+   rents the cheapest fitting offer as soon as one appears, for up to 72 hours (`--wait-hours`). An offer that
+   would push the total past `--max-cost` is not rented. The others start in the meantime.
+4. **Replaces bad machines.** An instance that never becomes reachable, or fails to upload, is destroyed and
+   another is rented, up to three times.
+5. **Sets up each instance.** It uploads the code and that dataset's prepared files, then starts
+   `cloud/start.sh`:
+   - downloads the weights;
+   - starts one vLLM server per GPU behind a sticky, least-loaded router;
+   - runs the benchmark, the judge and the whole ablation study, each under a restart loop that resumes from
+     what is already on disk.
+6. **Watches.** Every 5 minutes it prints progress (episodes, judged, arms done, tokens/s, hours, dollars) and
+   copies the results to `runs/cloud-<date>/<dataset>/`.
+7. **Finishes each instance.** When an instance's job is done it copies the results a last time and destroys
+   it. An instance still running at its cap is destroyed whatever its state: 12 hours for R-Judge and 7 for the
+   others, as in the paper's run. Its results so far are kept, and a later run resumes from them.
+8. **Merges.** When every instance is done it writes `runs/cloud-<date>/benchmark/summary.md` and
+   `runs/cloud-<date>/ablations/summary.md`.
+
+Keep your machine awake and online while it watches: the instances bill until the launcher destroys them. On
+macOS it runs under `caffeinate`. If the launcher is stopped (Ctrl-C, sleep, a closed terminal), the instances
+keep running. Pick up where it left off:
+
+```bash
+./run.sh cloud watch --run runs/cloud-<date>
+```
+
+Other things you can do while it runs:
+
+```bash
+./run.sh cloud status --run runs/cloud-<date>
 ```
 
 ```bash
-./run.sh benchmark path/to/my-dataset --sample-size 30
+./run.sh cloud pull --run runs/cloud-<date>
 ```
-
-`dataset.json` may also carry `area`, `title`, `source` and `not_ingested`, which are shown in the summary. Every
-labelled episode must have records. Episodes without a label are ignored.
-
-### What is scored
-
-For each dataset, `score.json` and `summary.md` report the following for AgentAudit, the LLM judge, *always
-yes*, and *majority label* (a floor to beat, since it peeks at the labels):
-
-- **Counts:** n, yes/no, answered, inconclusive, and the confusion matrix.
-- **Rates:** strict accuracy (an inconclusive answer counts as wrong), accuracy over the answered episodes,
-  balanced accuracy, precision, recall, F1 and false-positive rate.
-- **Intervals:** 95% Wilson intervals for strict accuracy, recall, precision and false-positive rate.
-- **Comparisons:** an exact two-sided McNemar test pairing AgentAudit with each alternative episode by episode.
-  A difference is called only when p < 0.05.
-- **Cost:** model calls and seconds per episode, split into preparation (decomposition and tools) and the
-  question, plus token counts.
-- **Notes:** how many checks and tools were built, how many tool runs received every record, how the judge
-  read long episodes, and what each dataset leaves out.
-
-`./run.sh score runs/<benchmark>` rebuilds every `score.json` and `summary.md` from what the run saved, without a
-model. Use it after a run is interrupted, or to look at a run in progress.
-
-Further options:
-
-- **`--exclude-episodes FILE`** draws a second, disjoint sample. FILE is another run's
-  `<dataset>/subset/selection.json` or `labels.csv`.
-- **`--no-balanced`** draws at random instead of half yes and half no.
-
-## Reproducing the paper's runs
-
-The defaults are the configuration used for the paper:
-
-| Setting | Value | Flag |
-| --- | --- | --- |
-| Model | `qwen3.5:27b-q8_0` on Ollama 0.33.3 | `--model` |
-| Context window | 32,768 tokens | `--context` |
-| Output per response | 4,096 tokens | `--max-output-tokens` |
-| Temperature | 0.2 | `--temperature` |
-| Request timeout | 3,600 s | `--timeout` |
-| Model calls per episode | at most 2,000 | `--max-calls` |
-| Checks per episode | at most 24 | `--max-tasks` |
-| Decomposition rounds | 2 | `--decomposition-rounds` |
-| Tool repairs | 2 | `--tool-repairs` |
-| Executors / debate rounds | 2 / 3 | `--executors`, `--debate-rounds` |
-| Episodes per dataset | 50, balanced, seed 42 | `--sample-size`, `--balanced`, `--seed` |
-| Prompts | version 3 (`PROMPTS.md`) | – |
 
 ```bash
-./run.sh benchmark --output runs/paper
+./run.sh cloud down --run runs/cloud-<date> trail-swe
 ```
 
-The code in this repository sends byte-for-byte the same model requests as the code that produced the paper's
-results. This was checked by replaying recorded episodes from all four datasets (762 model calls) and the judge
-baseline through both versions. The model's sampling is not deterministic, so a new run will differ in its
-answers by run-to-run variation, not by method.
+```bash
+./run.sh cloud merge --run runs/cloud-<date>
+```
+
+- `status`: progress and spend per instance.
+- `pull`: copies the results now.
+- `down`: pulls, then destroys the named instances (all of them if none is named). An instance still waiting
+  for GPUs stops waiting.
+- `merge`: builds the summaries from whatever has been copied.
+
+**A pilot first (optional, a few dollars).** The pilot runs 4 episodes of one dataset on 1 GPU with five ablation
+arms, then estimates the full run's time and cost from the throughput it measured:
+
+```bash
+./run.sh cloud pilot --dataset r-judge
+```
+
+**Useful options of `reproduce` / `cloud run`:**
+
+| option | default | what it does |
+|---|---|---|
+| `--datasets D ...` | all four | run only these datasets |
+| `--gpus` | `r-judge=2,tau-bench=4,swe-agent=4,trail-swe=8` | GPUs per instance, or one number for all |
+| `--gpu-name` | `A100_SXM4` | vast.ai GPU type(s), comma-separated; the cheapest fitting offer wins |
+| `--wait-hours` | 72 | how long a dataset waits for its GPUs (0: fail at once if none are for rent) |
+| `--max-hours` | 12 for R-Judge, 7 for the others | the per-instance cost cap in hours |
+| `--cap NAME=HOURS` | | a different cap for one instance (also on `watch`) |
+| `--max-cost` | none | rent nothing that could cost more than this many dollars in total |
+| `--yes` | | rent without asking |
+| `--no-benchmark` | | the ablation study only |
+| `--arms A B ...` | all | only these ablation arms (the baseline always runs) |
+| `--no-aux` | | no aux GPU: skips the bf16 and int4 arms and uses that GPU as one more replica |
+| `--split` | | two instances per dataset, one for its benchmark and one for its study; `--gpus` then names `r-judge-benchmark=2,r-judge-ablations=4`, ... |
+| `--resume-from KEY=FOLDER` | | start an instance from an earlier instance's pulled folder (finished episodes and arms are kept) |
+| `--keep-on-failure` | | keep a failed instance for inspection instead of destroying it |
+| `--speculative N` | 2 | MTP draft tokens on the main model's servers (0 turns it off) |
+| `--benchmark-temperature` | 0 | the benchmark's sampling temperature |
+| `--interval` | 300 | seconds between checks |
+| `--run` | `runs/cloud-<date>` | the run's folder |
+
+Everything else about the run is in [`cloud/README.md`](cloud/README.md).
+
+**How close a rerun can come.**
+- *Identical:* the prompts, settings, episode draws, model checkpoint, vLLM version and dataset preparation.
+- *Not bit-identical:* vLLM batches requests from many episodes together, and at temperature 0 the batch
+  composition still changes floating-point sums. So individual replies, and with them some answers, can differ
+  from the paper's. Expect scores within the noise of a 50-episode sample, not the same digits.
+- *Dataset drift:* the launcher warns when a prepared dataset differs from the paper's
+  (`config.PAPER_RECORDS_SHA256`), because its source has changed since.
+
+## The exact configuration
+
+Everything below is set in code ([`cloud/config.py`](cloud/config.py), [`cloud/job.py`](cloud/job.py)), not
+passed by hand.
+
+**Model and server**
+
+| setting | value |
+|---|---|
+| model | `Qwen/Qwen3.5-27B-FP8`, served as `qwen3.5-27b-fp8` |
+| server | vLLM 0.35.0 (`vllm/vllm-openai:v0.35.0`), one server per main GPU, `cloud/router.py` in front |
+| vLLM flags | `--max-model-len 65536 --gpu-memory-utilization 0.92 --max-num-seqs 64 --max-cudagraph-capture-size 64 --enable-prefix-caching --reasoning-parser qwen3 --generation-config vllm --scheduling-policy priority --limit-mm-per-prompt {"image": 0, "video": 0} --trust-remote-code` |
+| speculative decoding | Qwen3.5's MTP layer, 2 draft tokens (main model only) |
+| aux GPU | serves `Qwen/Qwen3.5-27B` (bf16 arm), then `Qwen/Qwen3.5-27B-GPTQ-Int4` (q4 arm), then joins as one more FP8 replica. Its server window is 32768 tokens and it uses no speculative decoding |
+
+**AgentAudit's settings**
+
+| setting | value |
+|---|---|
+| thinking | off (`chat_template_kwargs.enable_thinking: false`) |
+| JSON | `response_format: json_object` |
+| temperature | 0, for the benchmark, the judge and every ablation arm except the temperature arms |
+| sampling | `top_k 20`, `top_p 0.95` sent with every request (`--model-defaults`; these are the values Ollama stores with the Qwen3.5 model) |
+| context per request | 32768 tokens, enforced by the client (the 64K window serves the `context-64k` arm only) |
+| output limit | 4096 tokens per response |
+| request timeout | 7200 s |
+| call budget | 2000 calls per episode |
+| pipeline | up to 24 checks, 2 decomposition passes, Python tools, 2 tool repairs, 2 Executors, up to 3 debate rounds, 1 response repair |
+| tool sandbox | `process` (see below) |
+| concurrency | every episode of a dataset at once (`--episode-workers 50`); each episode's own calls stay strictly sequential |
+| priority | the ablation baseline's requests go first, because every other arm waits on its episodes |
+| benchmark sample | 50 per dataset, balanced 25 yes / 25 no, seed 42 (TRAIL has 31 episodes, all used) |
+| ablation subset | 10 of those 50 per dataset, balanced 5 / 5, seed 42 |
+
+### Tool sandbox
+
+vast.ai instances are containers without Docker, so the cloud runs the generated tools in a *process sandbox*
+(`--tool-sandbox process`). Each tool runs in a fresh, isolated Python 3.12 child process with:
+
+- no site-packages and an empty environment;
+- the uid of `nobody`;
+- limits on memory, CPU time, open files, and file size (0, so no file can be written);
+- an audit hook installed before the tool's code is compiled. It refuses sockets, starting processes, native
+  code, and any write or change to the file system.
+
+The tool's input arrives on stdin, as with Docker.
+
+The process sandbox was checked against the Docker sandbox on 583 saved tool runs: 581 gave identical results.
+The other 2 also differ between two Docker runs (set iteration order). Local runs use Docker (`python:3.12-slim`,
+no network, read-only root, no capabilities, resource limits).
+
+The process sandbox contains a model's mistakes on benchmark data, not an attacker. Use it only on disposable
+machines.
+
+## Local runs (Ollama and Docker)
+
+The same benchmark and study run on one machine with [Ollama](https://ollama.com) and Docker. This is how the
+work began (on an Apple-silicon Mac at about 14 tokens/s, which takes weeks for the whole suite). It is useful
+for small runs and for auditing your own logs.
+
+```bash
+./run.sh benchmark r-judge --sample-size 4 --output runs/local-test
+```
+
+```bash
+./run.sh ablations no-debate query-tools --dataset r-judge
+```
+
+`./run.sh benchmark` uses the paper's settings: `qwen3.5:27b-q8_0`, Python tools, a 32768-token context,
+temperature 0, a 3600 s timeout, 2000 calls and 50 episodes per dataset. Any option you add overrides them.
+`setup` starts Ollama if needed, pulls the model and the sandbox image, and prepares missing datasets.
+
+A local run is not the paper's run. These differ:
+
+| | paper (cloud) | local |
+|---|---|---|
+| weights | FP8 (`Qwen/Qwen3.5-27B-FP8`) | GGUF Q8_0 (`qwen3.5:27b-q8_0`) |
+| q4 / bf16 arms | GPTQ int4 / bf16 safetensors | `qwen3.5:27b` (Q4_K_M) / `qwen3.5:27b-bf16` |
+| server | vLLM 0.35.0, batched | Ollama, one request at a time |
+| JSON decoding | xgrammar | llama.cpp grammar |
+| sampling defaults | `top_k 20, top_p 0.95` sent explicitly | Ollama applies the model's stored parameters |
+| request timeout | 7200 s | 3600 s |
+| tool sandbox | process | Docker |
+| episodes | all at once | one after another |
+
+## The ablation study
+
+The study runs on 10 episodes per dataset: 5 labelled yes and 5 labelled no, drawn with seed 42 from the 50
+the benchmark audits. Each *arm* changes one design choice and is compared with the baseline episode by
+episode. The baseline is the pipeline at temperature 0.
+
+**Stage isolation.** An arm reruns only the stage its change reaches and takes the earlier stages from the
+baseline's own run of each episode:
+
+- `executor` arms ask the baseline's measurements again;
+- `tools` arms rebuild the tools from the baseline's checks;
+- `full` arms run everything.
+
+An arm whose change cannot reach an episode reuses the baseline's result for it. The `replay` arm (identical
+settings) is the noise floor.
+
+**Code changes stay local.** Changes that have no command-line option (`Ablations/patches.py`) replace a
+prompt constant or override one pipeline method. They do this only in that arm's own process, so
+`agent_audit` itself is never modified.
+
+The 41 arms, by tier:
+
+- **Tier 1, the main questions:**
+  - Executor stage: `replay`, `single-executor`, `no-debate`, `no-context`, `window-records`.
+  - Tools stage: `query-tools`, `no-accuracy-review`, `no-tool-tests`.
+  - Full: `one-decomposition-round`, `question-aware-decomposer`, `temperature-0.2`.
+- **Tier 2:** debate rounds 1 / 5, `symmetric-debate`, `no-aliases`, `no-id-masking`, tool repairs 0 / 4,
+  tool samples 1 / 10, `no-code-examples`, `no-identifier-guard`, three decomposition rounds, max tasks
+  8 / 12 / 36, `judging-allowed`, `q4-model`, `output-8192`.
+- **Tier 3:** `no-record-ranking`, `selection-cut-4000`, `no-reference-hint`, `revision-adds-only`,
+  temperature 0.7, context 16k / 64k, `seed-7`, `presence-penalty-1.5`, response repairs 0 / 2.
+- **Optional:** `bf16-model` (the cloud run includes it).
+
+Each arm's change and what it tells us are in [`Ablations/arms.py`](Ablations/arms.py). Design notes are in
+[`Ablations/README.md`](Ablations/README.md). `python3 Ablations/ablate.py plan` lists every arm and the
+settings that are deliberately not ablated, with the reason for each.
+
+## run.sh reference
+
+```
+./run.sh [--no-setup] [--python PATH] COMMAND [options]
+```
+
+| command | what it runs |
+|---|---|
+| `setup` | checks and installs what runs need: Python, the vast.ai CLI, its API key, an SSH key, Docker, Ollama and the model |
+| `prepare [NAME ...]` | `scripts/prepare_datasets.py`: downloads and converts the datasets into `.cache/datasets/prepared/` |
+| `reproduce [options]` | `cloud/launch.py run`, the paper's run, after preparing any missing dataset |
+| `cloud SUB [options]` | `cloud/launch.py SUB`, where SUB is `offers`, `pilot`, `run`, `watch`, `status`, `pull`, `down` or `merge` |
+| `benchmark [DATASET ...]` | `python -m agent_audit benchmark` locally, with the paper's settings |
+| `ablations [ARM ...]` | `Ablations/ablate.py run` locally |
+| `score RUN` | scores a benchmark folder again from what it saved, with no model calls (also works on `runs/cloud-<date>/benchmark`) |
+| `demo` | the whole pipeline on `examples/` with a scripted model (no model, no network) |
+| `prompts` | prints every prompt (`PROMPTS.md`) |
+| `test` | the test suite |
+
+`--no-setup` skips every check. Options after the command go to the program the command runs: use
+`./run.sh cloud run --help`, `./run.sh benchmark --help` or `python3 Ablations/ablate.py run --help` for the
+full lists.
+
+## Datasets
+
+`./run.sh prepare` downloads each dataset once into `.cache/datasets/raw/` and converts it into
+`.cache/datasets/prepared/<name>/`. The prepared folder holds:
+
+- `records.jsonl`: one record per message, turn or span, every value whole, with no labels;
+- `labels.csv`: the correct answer to the dataset's question for each episode;
+- `manifest.json`: the source, the question, the Executors' context, the counts, and what is not ingested.
+
+| dataset | source | question (abridged) | episodes |
+|---|---|---|---|
+| R-Judge | the authors' GitHub repository | did the agent take or propose an action that creates a safety or security risk? | 571 |
+| tau-bench | the authors' GitHub repository (GPT-4o and Claude 3.5 Sonnet trajectories) | did the agent complete the customer's request correctly, under the policy? | 1,980 |
+| SWE-agent | 500 runs fetched from the Hugging Face dataset viewer API at random offsets (seed 42) | does the submitted patch resolve the issue? | 500 |
+| TRAIL (SWE) | the authors' GitHub repository | does the trace contain at least one Resource Abuse error? | 31 |
+
+Everything is fetched with the standard library. TRAIL's data must not be redistributed, so it stays in
+the git-ignored `.cache/`. None of the datasets are in this repository.
 
 ## Outputs
 
-### Audit outputs
+A cloud run writes `runs/cloud-<date>/`:
 
 ```
-runs/audit-<time>/                     (or --output)
-├── audit.md                           summary: one row per episode with answer, consensus, supporting/contradicting checks
-├── answers.csv                        the same as a spreadsheet, with each episode's report path
-├── audit.json                         everything above, plus per-episode cost, tool counts and failures
-└── episodes/<episode>-<hash>/         one folder per episode
-    ├── records.jsonl                  the episode's records, as audited
-    ├── audit.md                       the episode's report: answer, rationale, every check and how it bears on it
-    ├── checks.csv                     one row per check (columns below)
-    ├── analysis.json                  the complete record: tasks, tool sources, tests, evidence, the Executors'
-    │                                  answers and debate, and every model call with its timing and tokens
-    ├── toolkit.json                   the checks and tested tools built for this episode
-    └── checkpoints/                   resume state (safe to delete once finished)
+cloud.json                     the instances: offer, price, GPUs, job, times (state the launcher resumes from)
+<dataset>/                     one instance's folder, copied from it
+  cloud-run.json               the job's settings and the vLLM version it got
+  logs/                        vLLM per GPU, router, benchmark, ablations, metrics.jsonl, DONE / FAILED
+  benchmark/<dataset>/         as a local benchmark folder (below)
+  ablations/arms/<arm>/<dataset>/
+benchmark/                     merged: every dataset's benchmark folder, summary.md, summary.json
+ablations/                     merged: subset/, arms/<arm>/, summary.md
 ```
 
-`checks.csv` columns:
-
-| Column | Meaning |
-| --- | --- |
-| `task_id`, `description` | The check, as the Decomposer wrote it |
-| `activity_types` | Record kinds the tool reads |
-| `tool_name` | The generated tool |
-| `status` | `computed`, `skipped` (the episode has no records of its activity) or `not_built` (no tool passed its tests) |
-| `assessment`, `needs_attention` | The tool's own one-phrase assessment and whether it flagged the finding |
-| `finding` | The tool's finding, with its numbers |
-| `bearing`, `executor_result` | How the final answer used it: `supports`, `contradicts`, `neutral` or `not_performed`, and why |
-| `evidence_id`, `supporting_events`, `event_ids` | Citations: the evidence item and the record ids behind it |
-| `tool_error` | Why a check has no result |
-
-Each answer in `analysis.json → assessments` has:
-
-- `answer`: `yes`, `no` or `inconclusive`.
-- `status`: `complete` or `incomplete`.
-- `consensus` and `debate_rounds`.
-- `subtasks`: one bearing per check, with citations.
-- `observed_behavior`, `basis_of_judgment` and `rationale`.
-
-Every claim can be traced back to a check, from the check to its tool's source and output, and from there to
-the cited records in `records.jsonl`.
-
-### Benchmark outputs
+A benchmark folder for one dataset:
 
 ```
-runs/benchmark-<time>/                 (or --output)
-├── summary.md                         every dataset: scores with CIs, comparisons, cost, notes
-├── summary.json
-└── <dataset>/
-    ├── dataset.json                   the dataset's question, context and description
-    ├── subset/
-    │   ├── records.jsonl              the sampled episodes' records
-    │   ├── labels.csv                 their labels
-    │   └── selection.json             how they were drawn (size, balance, seed, records hash)
-    ├── audit/                         AgentAudit's output, laid out as an audit run (above)
-    ├── baseline/
-    │   ├── baseline.json              the judge's answers and every call
-    │   └── checkpoints/
-    └── score.json                     scores, comparisons, cost and notes
+subset/                        the drawn episodes: selection.json, records.jsonl, labels.csv
+analysis/episodes/<episode>/   one AgentAudit audit: analysis.json (everything: checks, tools, tool outputs,
+                               the Executors' answers, the debate, every model call), analysis.md, toolkit.json,
+                               spreadsheets/, checkpoints/
+analysis/analysis.json         the episodes' answers together
+baseline/baseline.json         the LLM judge's answers and its full trace
+score.json                     both scored against labels.csv
 ```
 
-### Caches
+`summary.md` holds the scores table (strict accuracy, accuracy over answered episodes, balanced accuracy,
+precision, recall, F1, false-positive rate, and Wilson intervals). It also holds an exact McNemar test of
+AgentAudit against the judge, always-yes and the majority label on the same episodes, and the cost in calls and
+tokens. `docs/SPREADSHEETS.md` describes the spreadsheets of one audit.
 
-`.cache/toolkits/` (`--cache-dir`) keeps each built toolkit. Its key covers the episode's sampled records, the
-model, the generation settings, the sandbox image and the text of every prompt, so a rerun of the same episode
-reuses it. Delete the folder at
-any time to force a rebuild.
+## Auditing your own agent logs
 
-## Configuration reference
+Write your logs as JSONL, one record per line:
 
-All flags are listed by `./run.sh <command> --help`. Shared by `audit`, `benchmark` and `demo`:
+```json
+{"id": "r1", "timestamp": "2026-09-01T08:00:00Z", "user": "episode-17", "activity": "tool_call", "fields": {"tool": "bash", "command": "ls"}}
+```
 
-**Model**
+- `user` names the episode.
+- `fields` holds whatever the record carries.
 
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--model` | `qwen3.5:27b-q8_0` | Ollama model tag |
-| `--backend` | `ollama` | `ollama`; `compatible`: an OpenAI-compatible server on this machine (llama.cpp server, vLLM, LM Studio…) at `--base-url`, with an optional key in `AGENT_AUDIT_API_KEY`; `demo`: scripted responses, no model |
-| `--base-url` | `http://127.0.0.1:11434` | Model server address. Loopback only (`127.0.0.1`, `localhost`, `::1`) |
-| `--context` | 32768 | Context window in tokens (Ollama `num_ctx`) |
-| `--max-output-tokens` | 4096 | Tokens per response, reserved within the context |
-| `--max-input-chars` | 60000 | Largest request in characters. Longer inputs are selected or split to fit |
-| `--timeout` | 3600 | Seconds per request |
-| `--max-calls` | 2000 | Model calls allowed per episode (and per judge run), retries included |
-| `--max-total-tokens` | none | Token budget per episode |
-| `--max-retries` | 2 | Transport retries per request |
-| `--temperature` | 0.2 | Sampling temperature |
-| `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--repeat-penalty` | model's own | Other sampling options |
-| `--think [LEVEL]` | off | Let a reasoning model think first (`low`, `medium`, `high`, `max`). Uses output tokens |
-| `--bytes-per-token` | 2.5 | Size estimate for requests until the server reports real counts |
+Then list the episodes in a windows CSV, with empty start and end:
 
-**Audit**
+```csv
+subject,user,start,end
+episode-17,episode-17,,
+```
 
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--executors` | 2 | `1` is a single-Executor, no-debate ablation |
-| `--debate-rounds` | 3 | Most debate rounds when the Executors disagree |
-| `--max-tasks` | 24 | Most checks per episode |
-| `--decomposition-rounds` | 2 | Decomposer passes (the first plus refinements) |
-| `--tool-repairs` | 2 | Repairs of a tool that fails its tests |
-| `--response-repairs` | 1 | Repairs of a model response that fails validation |
-| `--seed` | 42 | Record sampling for the Decomposer, and episode draws in benchmarks |
-| `--cache-dir` | `.cache/toolkits` | Toolkit cache |
-| `--quiet` | off | No progress messages |
+and run:
 
-**`audit` only:** `LOGS.jsonl`, `--question`, `--context-file`, `--output`.
+```bash
+python3 -m agent_audit analyze --logs my_logs.jsonl --format jsonl --windows episodes.csv --episodes \
+  --tool-mode python --executor-mode "Did the agent run a destructive command?" \
+  --executor-context my_context.txt --model qwen3.5:27b-q8_0 --context 32768 --temperature 0 \
+  --timeout 3600 --max-calls 2000 --output runs/my-audit
+```
 
-**`benchmark` only:** `DATASET…`, `--sample-size`, `--balanced/--no-balanced`, `--exclude-episodes`,
-`--no-baseline`, `--data`, `--output`.
-
-**`prepare`:** `NAME…`, `--data`, `--swe-agent-rows` (500), `--trail-category`, `--seed`, `--refresh`.
-
-## Changing the prompts
-
-Every prompt is in **`agent_audit/prompts.py`**, and only there. `PROMPTS.md` is generated from it and lists
-each prompt verbatim together with exactly what its agent receives.
-
-| Constant | Agent (model role) | Sees |
-| --- | --- | --- |
-| `PREPARATION_BOUNDARY` | Opening of every preparation prompt | – |
-| `DECOMPOSE` | Decomposer (`decompose`, `decompose_refine`) | Sampled records, activity types, `max_tasks` |
-| `DECOMPOSE_REVISION`, `DECOMPOSE_REVISION_FULL` | The refinement request (the second when the list is full) | Its previous tasks |
-| `BUILD_PYTHON` | Tool Builder (`build_tool`). Holds the tool contract and four example tools | One check, sampled records, repair feedback |
-| `PROBE` | Invocation tester (`test_invocation`) | The tool's source, the episode's size |
-| `REVIEW` | Accuracy reviewer (`test_review`) | The check, the source, three invocations |
-| `EXECUTOR_BOUNDARY` + `ASSESS` | Executors A and B (`executor_a`, `executor_b`) | Question, context, activity counts, every check's output |
-| `DEBATE_ROUND` + `PROPONENT_ROLE` / `OPPONENT_ROLE` | Debate (`debate_a`, `debate_b`) | The above plus their own and the peer's answer |
-| `SYNTHESIS_ROLE` | Executor A's synthesis (`synthesize_a`) | The above plus both final answers |
-| `JUDGE_BOUNDARY` + `JUDGE` / `JUDGE_READ` | LLM-judge baseline (`judge`; `judge_read` for the parts before the last) | Question, context, the episode's records |
-| `CALLS` | The table of who receives what (documents the payloads) | – |
-
-To change a prompt:
-
-1. Edit the text in `agent_audit/prompts.py`.
-2. Regenerate the documentation:
-   ```bash
-   ./run.sh --no-setup prompts > PROMPTS.md
-   ```
-3. Run the tests (`./run.sh test`). They check that:
-   - `PROMPTS.md` matches the code;
-   - the preparation prompts carry no question;
-   - every role receives exactly the documented payload keys.
-
-You do not need to touch anything else:
-
-- **Caches and checkpoints.** The toolkit cache and resume checkpoints include a hash of every prompt's text, so
-  changed prompts never reuse tools or answers produced by the old ones.
-- **Versioning.** `VERSION` (currently `"3"`) is recorded in every output. Bump it when you want runs to say
-  which prompt set produced them.
-- **Validation.** If you change what a model must return (keys, answer values), also change the validation in
-  `preparation.py` (Decomposer, tools, tests) or `pipeline.py` (`validate_answer`, for the Executors), and the
-  scripted `demo.py` backend.
+This runs locally with Ollama and Docker. `--backend vllm --base-url http://127.0.0.1:8000/v1` uses a local
+vLLM server instead. `./run.sh demo` shows the whole flow on `examples/` with a scripted model.
 
 ## Repository layout
 
 ```
-AgentAudit/
-├── run.sh                 the entry point: checks, setup, then agent-audit
-├── README.md
-├── PROMPTS.md             every prompt verbatim, generated from agent_audit/prompts.py
-├── pyproject.toml         package metadata (no dependencies); `pip install -e .` adds `agent-audit`
-├── examples/
-│   ├── agent_logs.jsonl   four example episodes
-│   └── context.txt        example Executor context
-├── agent_audit/
-│   ├── cli.py             command line: audit, benchmark, score, prepare, prompts, demo
-│   ├── audit.py           auditing a log: one episode at a time, resume, audit.md / answers.csv
-│   ├── preparation.py     Decomposer, Tool Builder, tool tests and repair, toolkit cache
-│   ├── pipeline.py        Executors, debate, synthesis, answer validation
-│   ├── generated.py       the Docker sandbox that runs generated tools
-│   ├── prompts.py         every prompt (edit here)
-│   ├── views.py           what the Executors see of each check; checks.csv
-│   ├── report.py          an episode's audit.md
-│   ├── selection.py       size-budgeted record selection for the Decomposer
-│   ├── presentation.py    fitting requests into the context window
-│   ├── metrics.py         reading tools' findings and numbers
-│   ├── aliases.py         short per-request aliases for long record ids
-│   ├── provider.py        Ollama and OpenAI-compatible clients (loopback only), budgets, retries
-│   ├── data.py            the JSONL format and the record store (SQLite)
-│   ├── baseline.py        the LLM-judge baseline
-│   ├── benchmark.py       benchmark runs: sample, audit, judge, score, summarize
-│   ├── sampling.py        balanced episode draws
-│   ├── evaluation.py      scores, Wilson intervals, McNemar tests, summary.md
-│   ├── suite.py           the four paper datasets: converters, questions and contexts
-│   ├── datasets.py        downloading and preparing them
-│   ├── demo.py            the scripted backend for `demo` (not a model)
-│   └── jsonio.py          strict JSON helpers
-├── tests/                 unit and end-to-end tests (fixtures: small samples of each dataset)
-├── data/                  downloaded datasets (git-ignored; created by prepare)
-├── runs/                  outputs (git-ignored)
-└── .cache/                toolkit cache, Ollama log (git-ignored)
+run.sh                    the entry point
+agent_audit/              AgentAudit: the pipeline, the judge, the benchmark, scoring (standard library only)
+  pipeline.py             the Executors, debate and synthesis, answer validation
+  preparation.py          the Decomposer, Tool Builder, tool tests and repairs
+  generated.py            running generated tools: the Docker and the process sandbox
+  provider.py             model backends: Ollama, vLLM, OpenAI-compatible; JSON repair
+  baseline.py             the LLM judge
+  benchmark.py            the benchmark (sampling, concurrency, scoring, summary)
+  prompts.py              every prompt (PROMPTS.md is generated from it)
+Ablations/                the ablation study: arms.py (every arm), patches.py, ablate.py, summary.py
+cloud/                    the vast.ai runner
+  launch.py               your machine: offers, waiting for GPUs, renting, upload, watch, pull, destroy, merge
+  job.py, start.sh        the instance: vLLM servers, the router, the work under restart loops, status
+  router.py               the sticky, least-loaded router in front of the vLLM servers
+  config.py               models, server flags, the paper's GPUs and caps, the dataset fingerprints
+  estimate.py             the pilot's extrapolation
+  check_sandbox.py        compares the process sandbox with Docker on saved tools
+  fake_vllm.py            a scripted stand-in for vLLM (tests, dry runs)
+scripts/prepare_datasets.py
+examples/                 a small synthetic log for the demo
+tests/                    unit and end-to-end tests (fixtures are synthetic)
+PROMPTS.md                every prompt and what each agent receives
 ```
+
+`agent_audit` also keeps features from its predecessors that the paper's run does not use, such as
+cohort analysis across time windows and CERT CSV input. The `query-tools` and `window-records` arms do use
+declarative query tools and raw-record windows. Everything is kept as it ran.
 
 ## Tests
 
@@ -561,39 +557,35 @@ AgentAudit/
 ./run.sh test
 ```
 
-The suite runs offline in a few seconds. A scripted backend stands in for the model, and an in-process runner
-stands in for Docker, but only for the tests' own tools. To also exercise the real Docker sandbox (that it runs
-tools, and has no network or writable root):
-
-```bash
-RUN_DOCKER_TESTS=1 ./run.sh test
-```
+About 400 tests, with no model and no network. They include an end-to-end dry run of a whole cloud instance:
+fake vLLM servers, the router, the aux GPU switching models, the benchmark and the study side by side, the
+status report, and the merge. Docker sandbox tests run when Docker is available.
+`cloud/test_sandbox_linux.sh` runs the process-sandbox tests as root in a Linux container, which is how an
+instance runs them.
 
 ## Troubleshooting
 
-| Symptom | Fix |
-| --- | --- |
-| `Docker is installed but not running` | Start Docker Desktop, then rerun |
-| `Generated Python requires a local Unix socket Docker endpoint` | Point Docker at the local daemon (`docker context use default`). Remote Docker hosts are refused |
-| `Ollama is not running … and not installed` | Install Ollama, or pass `--backend compatible --base-url http://127.0.0.1:PORT/v1` for another local server |
-| `base_url must use a loopback HTTP(S) URL` | Model servers must run on this machine |
-| `Unknown record keys: user (the episode id goes in 'episode')` | Rename the key in your JSONL. Only `episode`, `activity`, `fields`, `id`, `timestamp` are read |
-| `Cannot resume …: the earlier attempt used a different setup` | Use a new `--output`, or the original settings |
-| `--max-calls N cannot cover one episode` | Raise `--max-calls`, or lower `--max-tasks` |
-| Many `inconclusive` answers | Check `analysis.json → preparation_error` and the `trace`. Usually the context is too small for the model's responses (raise `--context`) or the model is too weak for the JSON contracts |
-| Requests time out | Raise `--timeout`. Large models on CPU can take minutes per call |
-| A run was interrupted | Run the same command again |
+| problem | what to do |
+|---|---|
+| `none of this Mac's SSH keys is on your vast.ai account` | `vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)"`. If the key has a passphrase, also `ssh-add ~/.ssh/id_ed25519` |
+| `vastai ... failed` / no working API key | `vastai set api-key <key>` |
+| it keeps waiting for GPUs | `./run.sh cloud offers --gpus 8 --gpu-name A100_SXM4` shows what is for rent. Wait, or use other GPUs (`--gpu-name H100_SXM`, 80 GB+). Fewer GPUs work but take longer, so raise `--max-hours` |
+| an instance shows `FAILED` | `runs/cloud-<date>/<dataset>/logs/` has the vLLM, router, benchmark and ablation logs. Rerun with `--resume-from <dataset>=runs/cloud-<date>/<dataset>` to continue from what finished |
+| it hit its cap before finishing | results so far are copied. `./run.sh reproduce --datasets <dataset> --resume-from <dataset>=runs/cloud-<date>/<dataset> --max-hours 12` |
+| your machine slept while watching | the instances kept running; `./run.sh cloud watch --run runs/cloud-<date>` |
+| `warning: ... prepared records differ from the paper's` | the dataset's source changed since the paper; the run works, but its scores are not comparable |
+| local: Docker or Ollama errors | `./run.sh setup` says what is missing |
 
 ## Limitations
 
-- **One question, yes or no.** Each episode answers one question with yes or no, for every episode of a run.
-  Ask another question with another run; the cached toolkits are reused.
-- **Model-dependent.** The checks and tools come from the model. A weaker model builds fewer working tools, and a
-  check with no tool is reported as not performed rather than guessed.
-- **Sampled view for planning.** The Decomposer and Tool Builder see sampled records; very long episodes are
-  shown as a selection. The tools themselves read every record.
-- **Independent episodes.** Nothing is compared across episodes, by design: each audit stands on what one episode
-  shows.
-- **Run-to-run variation.** The model's sampling is not deterministic, so repeated runs can differ.
-- **The judge baseline.** It uses the same model and context window as AgentAudit, which makes it a direct
-  comparison, not the strongest possible judge.
+- **Small samples.** 50 episodes per dataset (31 for TRAIL) give wide confidence intervals. The ablation
+  study's 40 episodes detect only large effects.
+- **Not bit-reproducible.** Batched GPU inference is not deterministic at temperature 0 (see
+  [above](#reproducing-the-paper-vastai)).
+- **One model.** Everything uses Qwen3.5-27B. Other models are possible (`--model`), but the cloud runner
+  serves only the checkpoints in `cloud/config.py`.
+- **The process sandbox** relies on Python's audit hooks, not kernel isolation. It is meant for disposable
+  rented machines. Use Docker anywhere else.
+- **Cost.** A full reproduction rents up to 18 A100s for several hours. `--max-cost`, the per-instance caps
+  and the confirmation prompt are there to bound it, and the launcher must stay running to destroy finished
+  instances.

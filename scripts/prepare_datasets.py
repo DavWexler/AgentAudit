@@ -1,23 +1,28 @@
-"""Download the benchmark suite's datasets and convert them for AgentAudit.
+#!/usr/bin/env python3
+"""Download the suite's datasets and convert them for AgentAudit.
 
-``agent-audit prepare [NAME ...]`` downloads each dataset into
-``data/raw/<name>`` (kept, so a second run converts without downloading again;
-``--refresh`` downloads anew) and writes the converted dataset into
-``data/prepared/<name>``:
+    python3 scripts/prepare_datasets.py [NAME ...] [--swe-agent-rows N]
+        [--trail-category CATEGORY] [--seed N] [--refresh]
 
-    records.jsonl   one record per message, turn or span, every value whole; no labels
-    labels.csv      episode,label with yes/no, the correct answer to the dataset's question
-    dataset.json    source, question, Executor context, counts, what is not ingested
+NAME is one or more of the suite's datasets (default: all). Downloads go to
+.cache/datasets/raw/<name> and are kept, so a second run converts without
+downloading again (--refresh downloads anew). The converted dataset goes to
+.cache/datasets/prepared/<name>:
+
+    records.jsonl   one canonical record per message, turn or span, every value whole; no labels
+    labels.csv      subject,label with yes/no, the correct answer to its question
+    manifest.json   source, question, Executor context, counts, what is not ingested
 
 Sources: tau-bench, R-Judge and TRAIL come from their authors' GitHub
 repositories; SWE-agent rows from Hugging Face's dataset viewer API, which
 serves them as JSON, so nothing beyond the standard library is needed.
-SWE-agent has 80,036 runs; ``--swe-agent-rows`` of them (default 500) are
-fetched, one at a time at random offsets drawn with ``--seed``. TRAIL's data
-must not be redistributed; it stays in the git-ignored ``data/`` folder.
+SWE-agent has 80,036 runs; --swe-agent-rows of them (default 500) are fetched,
+one at a time at random offsets drawn with --seed. TRAIL's data must not be
+redistributed; it stays in this repository's git-ignored cache.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import random
 import sys
@@ -25,13 +30,15 @@ import time
 from pathlib import Path
 from urllib import error, parse, request
 
-from . import __version__
-from .data import DataError
-from .suite import SUITE, SuiteError, write_prepared
+HERE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE))
 
-ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data"
-RAW, PREPARED = DATA / "raw", DATA / "prepared"
+from agent_audit import __version__  # noqa: E402
+from agent_audit.data import DataError  # noqa: E402
+from agent_audit.suite import SUITE, SuiteError, write_prepared  # noqa: E402
+
+CACHE = HERE / ".cache" / "datasets"
+RAW, PREPARED = CACHE / "raw", CACHE / "prepared"
 USER_AGENT = f"agent-audit/{__version__} (dataset preparation)"
 
 
@@ -48,13 +55,13 @@ def fetch(url: str, *, attempts: int = 6) -> bytes:
                 return response.read()
         except error.HTTPError as problem:
             if problem.code not in (429, 500, 502, 503, 504) or attempt == attempts - 1:
-                raise SystemExit(f"agent-audit prepare: {url} answered HTTP {problem.code}") from None
+                raise SystemExit(f"prepare_datasets: {url} answered HTTP {problem.code}") from None
             retry_after = problem.headers.get("Retry-After", "")
             if retry_after.isdigit():
                 wait = max(wait, int(retry_after))
         except (OSError, error.URLError) as problem:
             if attempt == attempts - 1:
-                raise SystemExit(f"agent-audit prepare: could not download {url} ({problem})") from None
+                raise SystemExit(f"prepare_datasets: could not download {url} ({problem})") from None
         time.sleep(wait)
     raise AssertionError("unreachable")
 
@@ -72,7 +79,7 @@ def github_files(repo: str, prefixes: tuple[str, ...]) -> list[str]:
     """Paths of the repository's main-branch files under any of ``prefixes``."""
     tree = json.loads(fetch(f"https://api.github.com/repos/{repo}/git/trees/main?recursive=1"))
     if tree.get("truncated"):
-        raise SystemExit(f"agent-audit prepare: the file list of {repo} is truncated")
+        raise SystemExit(f"prepare_datasets: the file list of {repo} is truncated")
     return sorted(entry["path"] for entry in tree["tree"]
                   if entry["type"] == "blob" and entry["path"].startswith(prefixes) and entry["path"].endswith(".json"))
 
@@ -124,7 +131,7 @@ def download_swe_agent(raw: Path, args) -> None:
         if not target.exists():
             body = fetch(f"{api}&offset={offset}&length=1")
             if any(row.get("truncated_cells") for row in json.loads(body)["rows"]):
-                raise SystemExit(f"agent-audit prepare: the viewer truncated the row at offset {offset}")
+                raise SystemExit(f"prepare_datasets: the viewer truncated the row at offset {offset}")
             partial = target.with_name(target.name + ".partial")
             partial.write_bytes(body)
             partial.replace(target)
@@ -140,23 +147,42 @@ DOWNLOADS = {"tau-bench": download_tau_bench, "swe-agent": download_swe_agent,
              "r-judge": download_r_judge, "trail-swe": download_trail_swe}
 
 
-def prepare(args) -> int:
-    """``agent-audit prepare``: download and convert the named datasets (default: all)."""
-    names = [name for name in SUITE if name in args.names or not args.names]
-    raw_root, prepared_root = Path(args.data) / "raw", Path(args.data) / "prepared"
-    for name in names:
-        raw = raw_root / name
-        say(f"{name}: downloading into {raw} (cached files are kept)")
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("names", nargs="*", metavar="NAME", help=f"datasets (default: all): {', '.join(SUITE)}")
+    parser.add_argument("--swe-agent-rows", type=int, default=500, help="SWE-agent runs to fetch")
+    parser.add_argument("--trail-category", default=None,
+                        help="TRAIL error category the question asks about (default: the one annotated in "
+                             "closest to half of the traces)")
+    parser.add_argument("--seed", type=int, default=42, help="seed for the SWE-agent row offsets")
+    parser.add_argument("--refresh", action="store_true", help="download again even when files are cached")
+    args = parser.parse_args(argv)
+    unknown = sorted(set(args.names) - set(SUITE))
+    if unknown:
+        parser.error(f"unknown dataset {', '.join(unknown)}; choose from {', '.join(SUITE)}")
+    args.names = [name for name in SUITE if name in args.names or not args.names]
+    return args
+
+
+def main(argv=None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    for name in args.names:
+        raw = RAW / name
+        say(f"{name}: downloading into {raw.relative_to(HERE)} (cached files are kept)")
         DOWNLOADS[name](raw, args)
         options = {"category": args.trail_category} if name == "trail-swe" else {}
         try:
             conversion = SUITE[name].convert(raw, **options)
-            out = write_prepared(name, conversion, prepared_root / name)
+            out = write_prepared(name, conversion, PREPARED / name)
         except (SuiteError, DataError) as problem:
             say(f"{name}: {problem}")
             return 1
-        manifest = json.loads((out / "dataset.json").read_text(encoding="utf-8"))
+        manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
         say(f"{name}: {manifest['episodes']} episodes ({manifest['yes']} yes, {manifest['no']} no), "
-            f"{manifest['records']} records -> {out}")
+            f"{manifest['records']} complete records -> {out.relative_to(HERE)}")
         say(f"{name}: question: {manifest['question']}")
     return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

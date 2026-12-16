@@ -65,6 +65,23 @@ class OutputLimit(ProviderError):
     """
 
 
+class InvalidJSON(ProviderError):
+    """The model's reply is not one valid JSON object.
+
+    Grammar-constrained JSON (Ollama's ``format: "json"``, vLLM's
+    ``json_object``) still admits a duplicate key, and a runtime may return
+    something else: the R-Judge pilot on vLLM, 2026-12-10, lost one episode
+    of four to it at its first Decomposer call. Like a reply that fails
+    validation, it says nothing about the next attempt, so a caller with a
+    repair left asks again with the reason. ``excerpt`` holds the start of the
+    reply for the trace.
+    """
+
+    def __init__(self, message: str, excerpt: str = ""):
+        super().__init__(message)
+        self.excerpt = excerpt
+
+
 class Backend(Protocol):
     def complete(self, role: str, system: str, payload: dict) -> dict:
         """Return one JSON object for the requested auditing role."""
@@ -80,10 +97,12 @@ class _NoRedirect(request.HTTPRedirectHandler):
 
 # Every parse failure here becomes one safe ProviderError below, so these
 # hooks raise the plain ValueError that _json_object already catches.
-_STRICT = jsonio.strict_hooks(ValueError)
+_STRICT = jsonio.strict_hooks(ValueError, duplicate="Duplicate JSON key '{key}'")
 
 
-def _json_object(raw: str | bytes, *, allow_fence: bool = False) -> dict:
+def _json_object(raw: str | bytes, *, allow_fence: bool = False, reply: bool = False) -> dict:
+    """The JSON object ``raw`` holds; ``reply`` marks a model's own text, whose failure is InvalidJSON."""
+    text = raw
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
         text = text.strip()
@@ -96,7 +115,11 @@ def _json_object(raw: str | bytes, *, allow_fence: bool = False) -> dict:
         if not isinstance(value, dict):
             raise ValueError("Expected an object")
         return value
-    except (ValueError, TypeError, UnicodeError, RecursionError):
+    except (ValueError, TypeError, UnicodeError, RecursionError) as error:
+        if reply:
+            excerpt = text[:2000] if isinstance(text, str) else ""
+            reason = str(error)[:300] if isinstance(error, ValueError) else type(error).__name__
+            raise InvalidJSON(f"Model response is not a valid JSON object ({reason}).", excerpt) from None
         raise ProviderError("Model response is not a valid JSON object.") from None
 
 
@@ -111,7 +134,7 @@ def model_json(content: str) -> dict:
     """
     if isinstance(content, str) and "</think>" in content:
         content = content.rsplit("</think>", 1)[1]
-    return _json_object(content, allow_fence=True)
+    return _json_object(content, allow_fence=True, reply=True)
 
 
 def _integer(name: str, value: Any, minimum: int = 1) -> int:
@@ -129,7 +152,7 @@ def _number(name: str, value: Any, minimum: float = 0) -> float:
 # Sampling options a request may set beyond the temperature. Each is left out
 # of the request, and the model's own default applies, unless it is given:
 # Ollama models carry their publisher's recommended values in their
-# parameters, and the benchmark sweep varies them one at a time.
+# parameters, and the ablation study varies them one at a time.
 SAMPLING_OPTIONS = ("top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty")
 # Reasoning levels some local models accept besides plain on and off (Ollama's
 # ThinkValue): gpt-oss always reasons at one of these, Qwen3.8 and Muse
@@ -185,9 +208,9 @@ def _endpoint(base_url: str, suffix: str, *, local_only: bool = False) -> str:
 
 
 class OpenAICompatibleBackend:
-    """Chat Completions transport for a local OpenAI-compatible server supporting JSON object mode.
+    """Chat Completions transport for endpoints supporting JSON object mode.
 
-    The server must run on this machine (a loopback address). ``base_url`` is the API root (usually ending in ``/v1``), or the complete
+    ``base_url`` is the API root (usually ending in ``/v1``), or the complete
     ``/chat/completions`` endpoint. The endpoint must support temperature and
     max_completion_tokens; unsupported-parameter errors are not retried.
     ``cost_usd`` is a rate-based estimate, not a billing statement.
@@ -206,7 +229,7 @@ class OpenAICompatibleBackend:
         if not isinstance(model, str) or not model.strip():
             raise ProviderError("model must be a nonempty string.")
         self.model = model
-        self._url = _endpoint(base_url, "/chat/completions", local_only=True)
+        self._url = _endpoint(base_url, "/chat/completions")
         self._api_key = api_key if api_key is not None else os.environ.get("AGENT_AUDIT_API_KEY")
         if self._api_key is not None and (not isinstance(self._api_key, str) or any(ord(ch) < 32 or ord(ch) > 126 for ch in self._api_key)):
             raise ProviderError("API key must contain printable ASCII characters only.")
@@ -240,6 +263,9 @@ class OpenAICompatibleBackend:
             "response_format": {"type": "json_object"},
             "stream": False,
         }
+
+    def _headers(self) -> dict:
+        return {}
 
     def _usage(self, response: dict) -> tuple[int | None, int | None]:
         usage = response.get("usage")
@@ -401,7 +427,7 @@ class OpenAICompatibleBackend:
 
     def complete(self, role: str, system: str, payload: dict) -> dict:
         body, input_chars = self._prepare_request(role, system, payload)
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers = {"Content-Type": "application/json", "Accept": "application/json", **self._headers()}
         if self._api_key:
             headers["Authorization"] = "Bearer " + self._api_key
         max_response_bytes = min(16 * 1024 * 1024, max(1024 * 1024, self.max_output_tokens * 16 + 65536))
@@ -522,6 +548,107 @@ class OpenAICompatibleBackend:
             "settings": {"temperature": self.temperature, "max_output_tokens": self.max_output_tokens,
                          **({"sampling": dict(self.sampling)} if self.sampling else {})},
         }
+
+
+class VllmBackend(OpenAICompatibleBackend):
+    """A vLLM (or SGLang) OpenAI-compatible server, made to behave like OllamaBackend.
+
+    The generic compatible backend is for hosted APIs. Against a self-hosted
+    vLLM serving the same model the Ollama runs use, five things must match
+    for an arm to mean the same on both, and each is set here:
+
+    - **thinking**: Qwen3.5 reasons by default on vLLM. ``think`` (False by
+      default, as with Ollama) goes to the chat template as
+      ``chat_template_kwargs.enable_thinking``; reasoning tokens count against
+      ``max_output_tokens`` there too. vLLM's reasoning parser returns the
+      reasoning apart from the answer; a ``</think>`` left in the content is
+      cut by ``model_json`` as before.
+    - **context**: ``num_ctx`` bounds input plus reserved output exactly as
+      Ollama's does, so requests are fitted (records cut, Executors' views
+      trimmed) to the same size and a too-long one is refused before it is
+      sent. The server's ``--max-model-len`` must be at least ``num_ctx``.
+    - **JSON**: ``response_format: json_object``, vLLM's grammar-constrained
+      JSON, as Ollama's ``format: "json"``.
+    - **the model's own sampling defaults**: Ollama applies the parameters
+      stored with the model whenever a request leaves one out; vLLM applies
+      the checkpoint's generation_config instead. ``model_defaults`` holds the
+      Ollama model's values, sent whenever the run does not set the option
+      (start vLLM with ``--generation-config vllm`` so nothing else is
+      applied). The temperature is always sent.
+    - **outcome types**: a reply cut at the output limit raises OutputLimit,
+      any other unfinished reply ProviderError, as with Ollama.
+
+    ``session`` is sent as an ``X-Session-Id`` header so a router in front of
+    several replicas keeps one audit's calls on one server (its prefix cache);
+    ``priority`` (vLLM's ``--scheduling-policy priority``, lower first) orders
+    queued requests across runs. Neither shapes a response.
+    """
+
+    def __init__(self, model: str, base_url: str, *, think: bool = False, num_ctx: int = 16384,
+                 model_defaults: dict | None = None, session: str | None = None, priority: int | None = None,
+                 timeout: float = 600, **kwargs):
+        if think not in (True, False):
+            # Qwen3.5's template takes on or off; a reasoning level would be ignored silently.
+            raise ProviderError("think must be true or false for the vLLM backend.")
+        self.think = bool(think)
+        self.num_ctx = _integer("num_ctx", num_ctx)
+        self.model_defaults = sampling_options(**(model_defaults or {}))
+        if session is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", session):
+            raise ProviderError("session must be a short identifier.")
+        self.session = session
+        if priority is not None and (type(priority) is not int or abs(priority) > 1_000_000):
+            raise ProviderError("priority must be an integer.")
+        self.priority = priority
+        super().__init__(model, base_url, timeout=timeout, **kwargs)
+        if self.max_output_tokens >= self.num_ctx:
+            raise ProviderError("max_output_tokens must be smaller than num_ctx.")
+        if parse.urlsplit(self._url).scheme == "http":
+            # Loopback only (``_endpoint``): a global HTTP_PROXY must not see the evidence.
+            self._opener = request.build_opener(request.ProxyHandler({}), _NoRedirect())
+
+    def _body(self, messages: list[dict]) -> dict:
+        body = {
+            "model": self.model, "messages": messages,
+            "temperature": self.temperature, **self.model_defaults, **self.sampling,
+            "max_tokens": self.max_output_tokens,
+            "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {"enable_thinking": self.think},
+            "stream": False,
+        }
+        if "repeat_penalty" in body:
+            # vLLM's name for the same multiplicative penalty.
+            body["repetition_penalty"] = body.pop("repeat_penalty")
+        if self.priority is not None:
+            body["priority"] = self.priority
+        return body
+
+    def _context_limit(self) -> int:
+        return self.num_ctx
+
+    def _content(self, response: dict) -> str:
+        try:
+            reason = response["choices"][0].get("finish_reason")
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise ProviderError("Provider response has no assistant text content.") from None
+        if reason not in ("stop", "length", None):
+            raise ProviderError(f"Model response is incomplete (finish_reason={reason!r}).")
+        return super()._content(response)
+
+    def _headers(self) -> dict:
+        return {"X-Session-Id": self.session} if self.session else {}
+
+    def stats(self) -> dict:
+        result = super().stats()
+        result["backend"] = "vllm"
+        result["cost_usd"] = None
+        result["cost_is_estimated"] = False
+        result["cost_scope"] = "Self-hosted: no per-token fee; GPU rental is not priced here."
+        # The same keys as Ollama's settings, so the two generation identities
+        # differ in the backend and model only; the defaults sent stand in
+        # for the parameters Ollama reads from the model.
+        result["settings"].update(think=self.think, num_ctx=self.num_ctx, serial_calls=True,
+                                  **({"model_defaults": dict(self.model_defaults)} if self.model_defaults else {}))
+        return result
 
 
 class OllamaBackend(OpenAICompatibleBackend):

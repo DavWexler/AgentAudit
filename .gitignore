@@ -1,8 +1,7 @@
-# Datasets are downloaded by `./run.sh prepare`; TRAIL's data must not be redistributed.
-data/
-# Run outputs and caches
-runs/
+# Datasets and run outputs: `./run.sh prepare` downloads the datasets into .cache/ (TRAIL's data must not be
+# redistributed); runs write to runs/.
 .cache/
+runs/
 # Python
 __pycache__/
 *.pyc

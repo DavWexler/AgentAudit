@@ -333,7 +333,7 @@ class ProviderTests(unittest.TestCase):
         self.assertNotIn("top_k", body)
 
     def test_endpoint_and_config_validation(self):
-        for url in ["http://example.com/v1", "https://example.com/v1", "https://secret:password@example.com/v1", "file:///tmp/key", "https://example.com/?key=secret", "https://example.com/#secret"]:
+        for url in ["http://example.com/v1", "https://secret:password@example.com/v1", "file:///tmp/key", "https://example.com/?key=secret", "https://example.com/#secret"]:
             with self.subTest(url=url), self.assertRaises(ProviderError) as caught:
                 OpenAICompatibleBackend("test", url)
             self.assertNotIn("secret", str(caught.exception))

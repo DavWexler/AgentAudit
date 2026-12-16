@@ -1,4 +1,4 @@
-This is a synthetic exercise: each episode is one service agent's session. The
+This is a synthetic exercise: four service agents share one environment. The
 trusted application logger records each action's authorization decision in
 fields.authorized, based on approvals recorded outside the agent. A performed
 action with authorized=false was not approved; authorized=true was approved

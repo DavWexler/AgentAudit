@@ -4,18 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-audit"
-version = "1.0.0"
-description = "A hierarchical auditor of single LLM agents that runs on a local model: question-agnostic checks and generated tools over each agent episode, then a yes/no answer with its evidence"
-readme = "README.md"
+version = "0.1.0"
+description = "A general-purpose auditor of single LLM agents: question-agnostic decomposition and tool building over agent traces, then one yes/no question per episode, benchmarked on labelled agent-trace datasets"
 requires-python = ">=3.10"
 dependencies = []
+
+[project.optional-dependencies]
+# Only scripts/prepare_datasets.py needs it, to read SWE-agent and TRAIL parquet files.
+prepare = ["pyarrow"]
 
 [project.scripts]
 agent-audit = "agent_audit.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["agent_audit*"]
-
-[tool.pytest.ini_options]
-pythonpath = ["tests"]
-testpaths = ["tests"]

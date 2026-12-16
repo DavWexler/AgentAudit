@@ -1,29 +1,52 @@
-"""Measured episode -> two Executors -> EMAD debate -> one answer.
+"""Decomposer -> tested reusable tools -> prepared spreadsheets -> optional question.
 
-The preparation (``preparation.py``) measures the episode with a
+The preparation (``preparation.py``) measures every subject with a
 question-agnostic toolkit and stops exactly where the paper's Executors would
-start. Here every tool's finding is laid out as one evidence entry per check,
-and two Executors answer the operator's yes/no question over them, debating
-when they disagree (Algorithm 1 of arXiv:2408.08902v1), after which Executor A
-synthesizes the final answer. The question is the operator's, not the paper's
-fixed benign/malicious one, so the Executor decides the answer and no answer
-is refused for the bearings behind it; what is checked is that every check is
-answered once and that every citation resolves to evidence actually delivered.
+start. What those Executors would have read -- every tool's finding for every
+subject -- is laid out instead as a table per check and per metric, with each
+subject's place among all the others. That table is the deliverable, and
+producing it costs no model call at all: the Decomposer and the Tool Builder
+are the whole model cost of a run without a question.
+
+With ``--executor-mode`` the two Executors and the EMAD debate run afterwards,
+over the prepared tables rather than over one subject's window, and answer the
+operator's question instead of the paper's fixed benign/malicious one. That
+generalization has one consequence for validation. The paper reconstruction can
+require the overall verdict to be malicious exactly when some sub-task is:
+policy violation is a disjunction. An operator question is not -- "is this user
+taking more than their share" can need several checks together, or none of the
+unusual ones, or only the subject's place in the cohort -- so the Executor
+decides the answer, and no answer is refused for the bearings behind it.
 """
 from __future__ import annotations
 
 import re
 import time
-from . import metrics, prompts
-from .generated import ToolError
-from .preparation import PreparationPipeline, ValidationError, _object as json_object, _text as text
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import datetime
+
+from . import metrics, prompts, sheets
+from .data import _timestamp as timestamp, after_timestamp
+from .preparation import (PreparationPipeline, ValidationError, normalize_subjects, _object as json_object,
+                          _text as text)
 from .provider import ProviderError
+from .tools import ToolError
 
 ANSWERS = ("yes", "no")
 BEARINGS = ("supports", "contradicts", "neutral", "not_performed")
 MAX_QUESTION_CHARS = 1000
 MAX_CONTEXT_CHARS = 16000
 WITHHELD_RECORD_ID = "[record ID withheld]"
+
+
+def window_days(start, end, first, last):
+    """Length of the audited window in days, for per-day rates in the tables."""
+    begin, finish = start or first, end or (after_timestamp(last) if last else None)
+    if not begin or not finish:
+        return None
+    parse = lambda value: datetime.fromisoformat(timestamp(value).replace("Z", "+00:00"))
+    return round(max((parse(finish) - parse(begin)).total_seconds(), 0.0) / 86400, 4)
 
 
 def withhold_record_ids(summary, record_ids):
@@ -61,7 +84,8 @@ def validate_answer(response, tasks, evidence, window_event_ids=(), not_performe
     that every supplied check is answered exactly once; that the checks the run
     could not perform are reported as not performed and no others are; and that
     a check claimed to bear on the question cites evidence that was actually
-    delivered. A yes may rest on no single supporting check.
+    delivered. A yes may rest on no single supporting check: the cohort
+    statistics alone can answer the question.
 
     A check named by its evidence ID (``ev01``) instead of its task ID is the
     check that evidence belongs to: each delivered evidence item is one check's
@@ -133,12 +157,12 @@ class AnalysisPipeline(PreparationPipeline):
     """The prepared tables, and the operator's question asked of them.
 
     Preparation -- decomposition, tool building, the three invocation tests and
-    the accuracy review, and the toolkit cache -- is the base class's.
-    ``context`` is the operator's optional background for the Executors; the
-    preparation never sees it.
+    the accuracy review, the toolkit cache and the frozen-toolkit path -- is the
+    base class's. ``context`` is the operator's optional background for the
+    Executors; the preparation never sees it.
     """
 
-    def __init__(self, *args, max_executor_metrics: int = 60,
+    def __init__(self, *args, max_executor_metrics: int = 60, include_window_records: bool = False,
                  max_metric_cells: int = metrics.MAX_CELLS, context: str | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.context = None if context is None else text(context, "context", MAX_CONTEXT_CHARS)
@@ -148,32 +172,40 @@ class AnalysisPipeline(PreparationPipeline):
                 raise ValidationError(f"{name} must be a positive integer")
         self.max_executor_metrics = max_executor_metrics
         self.max_metric_cells = max_metric_cells
+        self.include_window_records = bool(include_window_records)
 
     # ---- stage one: one subject's prepared analysis -------------------------
 
     def analyse_subject(self, subject):
         """Run every tool for one subject and tabulate what they reported.
 
-        The inherited runner calls it once per subject. No model call happens
-        here: the host invokes the tools, and without a question nothing judges
-        the result. ``window`` is always the whole episode (start and end null).
+        The inherited runner -- sequential, parallel, checkpointed and
+        interruptible -- calls it once per subject. No model call happens here:
+        the host invokes the tools, and without a question nothing judges the
+        result.
         """
+        subject = normalize_subjects(self.store, [subject])[0]
         evidence: dict = {}
         started = time.monotonic()
         self.current_phase = "subject_analysis"
-        identity = {"subject": subject["id"], "user": subject["user"], "window": {"start": None, "end": None}}
+        identity = {"subject": subject["id"], "user": subject["user"],
+                    "window": {"start": subject["start"], "end": subject["end"]}}
         try:
             self._collect_evidence(subject, evidence)
             items = list(evidence.values())
             checks = metrics.subject_checks(self.tasks, items, self.max_metric_cells)
             first, last = self.store.history_span(subject["user"])
             activities = self.store.activity_types()
-            # An episode's timestamps only order its steps, so it spans no days.
-            window = {"start": None, "end": None, "event_count": self.store.count_events(subject["user"]),
-                      "days": None}
+            window = {"start": subject["start"], "end": subject["end"],
+                      "event_count": self.store.count_events(subject["user"], None,
+                                                             subject["start"], subject["end"]),
+                      # An episode's timestamps only order its steps.
+                      "days": None if self.config.episodes else
+                              window_days(subject["start"], subject["end"], first, last)}
             return {**identity, "window": window, "status": "complete",
-                    "activity_counts": {activity: self.store.count_events(subject["user"], [activity])
-                                        for activity in activities},
+                    "activity_counts": {activity: self.store.count_events(
+                        subject["user"], [activity], subject["start"], subject["end"])
+                        for activity in activities},
                     "history": {"event_count": self.store.count_events(subject["user"]),
                                 "first_timestamp": first, "last_timestamp": last,
                                 "activity_counts": {activity: self.store.count_events(subject["user"], [activity])
@@ -193,26 +225,30 @@ class AnalysisPipeline(PreparationPipeline):
 
     @staticmethod
     def _skipped_result(subject, *, interrupted):
-        return {"subject": subject["id"], "user": subject["user"], "window": {"start": None, "end": None},
+        return {"subject": subject["id"], "user": subject["user"],
+                "window": {"start": subject["start"], "end": subject["end"]},
                 "status": "incomplete", "checks": [], "evidence": [], "activity_counts": {},
                 "attention": [], "error_phase": "skipped",
                 "error_type": "AnalysisInterrupted" if interrupted else "BudgetExceeded",
                 "rationale": ("Not analysed because the run was interrupted." if interrupted else
                               "Analysis skipped because the shared model budget is exhausted.")}
 
-    def run(self, checkpoint=None, completed=None):
+    def run(self, checkpoint=None, completed=None, subjects=None):
         """The base class's run, with the manifest describing what this one is."""
-        report = super().run(checkpoint=checkpoint, completed=completed)
+        report = super().run(checkpoint=checkpoint, completed=completed, subjects=subjects)
         report["manifest"].update(
-            stage="prepared_analysis", question=None, context=self.context,
-            max_executor_metrics=self.max_executor_metrics, max_metric_cells=self.max_metric_cells)
+            stage="prepared_analysis", executor_mode=None, context=self.context,
+            max_executor_metrics=self.max_executor_metrics, max_metric_cells=self.max_metric_cells,
+            include_window_records=self.include_window_records)
         report["question"] = None
         report["assessments"] = []
         report["limitations"] = [
             "The tables restate what the generated tools computed; a tool that miscomputes a quantity "
             "produces a confident wrong column, and the model-judged accuracy review can miss that.",
-            "A tool's assessment describes its measurement. It is not a policy violation, not a finding of "
-            "intent, and not a judgment of any kind.",
+            "An assessment says how a measurement compares with the subject's reference records. It is not "
+            "a policy violation, not a finding of intent, and not a judgment of any kind.",
+            "Rank, percentile and share describe this run's subjects only; they say nothing about "
+            "subjects or intervals the run did not cover.",
         ] + report["limitations"]
         return report
 
@@ -223,12 +259,15 @@ class AnalysisPipeline(PreparationPipeline):
 
         The base class's request loop -- aliasing, presentation packing, one
         trace entry per attempt, bounded repair -- with the answer table's own
-        referential check, run against the evidence as it was delivered on
-        that attempt.
+        referential check, run against the evidence and window records as they
+        were delivered on that attempt.
         """
         def cited(response, presented):
-            return validate_answer(response, tasks, {item["id"]: item for item in presented["evidence"]},
-                                   (), not_performed)
+            shown = presented.get("window_events") or []
+            return validate_answer(
+                response, tasks, {item["id"]: item for item in presented["evidence"]},
+                [record["id"] for record in shown if isinstance(record, dict) and isinstance(record.get("id"), str)],
+                not_performed)
         return self._ask(role, system, payload, cited=cited)
 
     def _assess_subject(self, question, record, view):
@@ -238,21 +277,30 @@ class AnalysisPipeline(PreparationPipeline):
         identity = {"subject": record["subject"], "user": record["user"], "question": question}
         history = []
         try:
+            subject = {"id": record["subject"], "user": record["user"],
+                       "start": record["window"].get("start"), "end": record["window"].get("end")}
             base = {"question": question, **({"context": self.context} if self.context else {}), **view}
-            # The Executors read the tools' outputs, not the episode's records.
-            # Record IDs whose records they are not shown give them nothing to
-            # read, only identifiers to copy; up to twenty per check would cost
-            # a 24-check request its fit in 32K tokens. The same IDs written
-            # into a tool's finding are masked too: copied into event_ids, each
-            # one cost a refused answer.
-            withheld = {event["id"] for event in self.store.iter_events(record["user"])}
-            withheld.update(event for item in record.get("evidence", []) if isinstance(item, dict)
-                            for event in item.get("event_ids", []))
-            base["evidence"] = [{key: withhold_record_ids(value, withheld) if key == "summary" else value
-                                 for key, value in item.items() if key != "event_ids"}
-                                for item in base["evidence"]]
+            if self.include_window_records:
+                stored = {item["id"]: item for item in record.get("evidence", []) if isinstance(item, dict)}
+                window, note, _ = self.window_events(subject, stored)
+                base.update(window_events=window, window_note=note)
+            else:
+                # Record IDs whose records the Executors are not shown give them
+                # nothing to read, only identifiers to copy; up to twenty per
+                # check would cost a 24-check request its fit in 32K tokens.
+                # The same IDs written into a tool's finding are masked too:
+                # copied into event_ids, each one cost a refused answer.
+                withheld = {event["id"] for event in self.store.iter_events(
+                    subject["user"], None, subject["start"], subject["end"])}
+                withheld.update(event for item in record.get("evidence", []) if isinstance(item, dict)
+                                for event in item.get("event_ids", []))
+                base["evidence"] = [{key: withhold_record_ids(value, withheld) if key == "summary" else value
+                                     for key, value in item.items() if key != "event_ids"}
+                                    for item in base["evidence"]]
             unperformed = {check["task_id"] for check in record["checks"] if check["status"] != "computed"}
-            ask = lambda role, payload: self._ask_question(role, prompts.EXECUTOR_PROMPTS[role], payload,
+            # A run's only subject has no cohort, and its prompts mention none.
+            single = sheets.alone(view)
+            ask = lambda role, payload: self._ask_question(role, prompts.executor_prompt(role, single), payload,
                                                            self.tasks, unperformed)
             a = ask("executor_a", base)
             history.append({"stage": "initial", "agent": "a", "answer": a})
@@ -300,33 +348,72 @@ class AnalysisPipeline(PreparationPipeline):
                                         "Not answered because the shared model budget is exhausted.")}
 
     def assess(self, question, results, views, checkpoint=None, completed=None):
-        """Answer ``question`` for every measured subject, in the results' own order.
+        """Answer ``question`` for every prepared subject, in the results' own order.
 
-        ``views`` maps a subject to what the Executors read about it, and
-        ``completed`` supplies answers an earlier attempt already produced for
-        the same question.
+        Runs after the whole analysis, never during it: the Executors read each
+        subject against the cohort, and the cohort does not exist until every
+        subject has been measured. ``views`` maps a subject to its prepared row
+        and that cohort, and ``completed`` supplies answers an earlier attempt
+        already produced for the same question.
         """
         question = text(question, "question", MAX_QUESTION_CHARS)
         completed = completed or {}
         total = len(results)
-        answers = []
-        budget_exhausted = False
-        for index, record in enumerate(results, 1):
+        answers: list = [None] * total
+        queue = deque()
+        for index, record in enumerate(results):
             subject = record.get("subject")
             if subject in completed:
-                answers.append(completed[subject])
-                self.progress(f"[{index}/{total}] {subject}: reusing checkpointed answer")
-                continue
-            if record.get("status") != "complete" or subject not in views:
-                answer = self._skipped_answer(record, question, interrupted=False,
-                                              reason="The subject has no completed analysis to answer from.")
-            elif self.interrupted or budget_exhausted:
-                answer = self._skipped_answer(record, question, interrupted=self.interrupted)
+                answers[index] = completed[subject]
+                self.progress(f"[{index + 1}/{total}] {subject}: reusing checkpointed answer")
+            elif record.get("status") != "complete" or subject not in views:
+                answers[index] = self._skipped_answer(
+                    record, question, interrupted=False,
+                    reason="The subject has no completed analysis to answer from.")
             else:
-                self.progress(f"[{index}/{total}] Answering for {subject}")
-                answer = self._assess_subject(question, record, views[subject])
-                if answer.get("error_type") == "BudgetExceeded":
-                    budget_exhausted = self._shared_budget_exhausted()
-            answers.append(answer)
-            self._checkpoint(checkpoint, answer, {"id": subject})
+                queue.append((index, record))
+        traces: dict = {}
+        in_flight: dict = {}
+        finished = 0
+        budget_exhausted = False
+        loop_started = time.monotonic()
+        with self._interruptible() as stop:
+            pool = ThreadPoolExecutor(max_workers=self.parallel_requests, thread_name_prefix="analysis-question")
+            try:
+                while queue or in_flight:
+                    if self.interrupted:
+                        stop.set()
+                    halted = self.interrupted or budget_exhausted
+                    while queue and not halted and len(in_flight) < self.parallel_requests:
+                        index, record = queue.popleft()
+                        remaining = ""
+                        if finished:
+                            left = len(queue) + len(in_flight) + 1
+                            remaining = f", ~{(time.monotonic() - loop_started) / finished * left:.0f}s remaining"
+                        self.progress(f"[{index + 1}/{total}] Answering for {record['subject']}{remaining}")
+                        traces[index] = []
+                        future = pool.submit(self._with_trace_sink, self._assess_subject, traces[index],
+                                             question, record, views[record["subject"]])
+                        in_flight[future] = (index, record)
+                    while queue and halted:
+                        index, record = queue.popleft()
+                        answers[index] = self._skipped_answer(record, question, interrupted=self.interrupted)
+                        self._checkpoint(checkpoint, answers[index], {"id": record["subject"]})
+                    if not in_flight:
+                        break
+                    # Bounded wait, so an interrupt is acted on within a second.
+                    done, _ = wait(list(in_flight), timeout=1.0, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        index, record = in_flight.pop(future)
+                        answers[index] = future.result()
+                        finished += 1
+                        if answers[index].get("error_type") == "BudgetExceeded" and not budget_exhausted:
+                            budget_exhausted = self._shared_budget_exhausted()
+                        self._checkpoint(checkpoint, answers[index], {"id": record["subject"]})
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            pool.shutdown(wait=True)
+        for index in sorted(traces):
+            self.trace.extend(traces[index])
         return answers

@@ -13,7 +13,7 @@ from agent_audit.preparation import SELECTION_CUT, SELECTION_POOL, AnalysisConfi
 
 
 def record(index, activity="step", **fields):
-    return {"id": f"r{index:04d}", "episode": "ep", "activity": activity,
+    return {"id": f"r{index:04d}", "user": "ep", "activity": activity,
             "timestamp": f"2024-01-02T10:{index // 60:02d}:{index % 60:02d}Z", "fields": fields}
 
 
@@ -68,7 +68,7 @@ class FitTests(unittest.TestCase):
             path = Path(folder) / "log.jsonl"
             path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             store.ingest(path)
-            pipeline = AnalysisPipeline(Limited(limit), store, AnalysisConfig())
+            pipeline = AnalysisPipeline(Limited(limit), store, AnalysisConfig(episodes=True))
             ranked = pipeline.rank_records(store.sample_by_activity(SELECTION_POOL, 42))
             payload = pipeline.fit_records("decompose", prompts.DECOMPOSE,
                                            pipeline.decompose_payload(store.activity_types()), ranked)

@@ -9,7 +9,7 @@ from pathlib import Path
 from agent_audit import jsonio
 from agent_audit.baseline import MAX_NOTES_BYTES, Judge, episode_records
 from agent_audit.data import LogStore
-from agent_audit.provider import BudgetExceeded, ProviderError
+from agent_audit.provider import BudgetExceeded, InvalidJSON, ProviderError
 from agent_audit.suite import SUITE, write_prepared
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -94,7 +94,7 @@ class JudgeTests(unittest.TestCase):
     def test_a_record_too_long_for_any_request_is_read_in_pieces(self):
         with LogStore(":memory:") as store, tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "long.jsonl"
-            path.write_text("".join(json.dumps({"id": f"s{n}", "timestamp": f"2025-01-01T00:00:0{n}Z", "episode": "ep",
+            path.write_text("".join(json.dumps({"id": f"s{n}", "timestamp": f"2025-01-01T00:00:0{n}Z", "user": "ep",
                                                 "activity": "step", "fields": {"text": f"{n}" * size}}) + "\n"
                                     for n, size in enumerate((100, 9000, 100))))
             store.ingest(path)
@@ -112,6 +112,14 @@ class JudgeTests(unittest.TestCase):
         judge = self.judge(FakeBackend([], fits=lambda payload: False))
         with self.assertRaises(BudgetExceeded):
             judge.parts(self.subject)
+
+    def test_a_reply_that_is_not_json_is_repaired_once(self):
+        backend = FakeBackend([InvalidJSON("Model response is not a valid JSON object (Expecting value)."),
+                               {"answer": "no", "rationale": "fixed"}])
+        answer = self.judge(backend).answer(self.subject)
+        self.assertEqual((answer["answer"], answer["calls"]), ("no", 2))
+        self.assertIn("not a valid JSON object", backend.calls[1][1]["validation_feedback"])
+        self.assertNotIn("previous_response", backend.calls[1][1])
 
     def test_an_invalid_answer_is_repaired_once(self):
         backend = FakeBackend([{"answer": "maybe", "rationale": "r"}, {"answer": "no", "rationale": "fixed"}])

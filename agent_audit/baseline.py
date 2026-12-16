@@ -1,7 +1,7 @@
 """The benchmark's reference point: one model reads an episode and answers.
 
 Same backend, model, question and context as the Executors; no Decomposer, no
-tools, no debate. Whether AgentAudit's answers beat these is what
+tools, no cohort, no debate. Whether AgentAudit's answers beat these is what
 says the hierarchy adds something over simply asking the model.
 
 The judge reads every record of the episode, whole and in order. An episode
@@ -23,7 +23,7 @@ from . import jsonio, prompts
 from .generated import strip_provenance
 from .pipeline import ANSWERS, MAX_CONTEXT_CHARS, MAX_QUESTION_CHARS
 from .preparation import ValidationError, digest, _object, _text
-from .provider import BudgetExceeded, ProviderError
+from .provider import BudgetExceeded, InvalidJSON, ProviderError
 
 ROLE, READ_ROLE = "judge", "judge_read"
 # The notes carried from one part to the next, as UTF-8 bytes of their JSON text.
@@ -60,7 +60,7 @@ def episode_records(store, subject):
     """The subject's records as the judge reads them: whole, in order, without ingestion provenance."""
     return [{"id": event["id"], "timestamp": event["timestamp"], "activity": event["activity"],
              "fields": strip_provenance(event).get("fields", {})}
-            for event in store.events(subject["user"])]
+            for event in store.events(subject["user"], None, subject["start"], subject["end"])]
 
 
 class Judge:
@@ -164,6 +164,13 @@ class Judge:
             try:
                 response = self.backend.complete(role, system, sent)
                 entry["response"] = response
+            except InvalidJSON as error:
+                entry.update(valid=False, error_type="InvalidJSON", error=str(error), reply_excerpt=error.excerpt)
+                if attempt == self.response_repairs:
+                    raise
+                repair = {"validation_feedback": f"{error} Reply with exactly one JSON object.",
+                          "previous_response_omitted": True}
+                continue
             except ProviderError as error:
                 entry.update(valid=False, error_type=type(error).__name__, error=str(error))
                 raise

@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from agent_audit.data import LogStore, _clean
 from agent_audit.generated import DockerPythonRunner, _run_process, tool_call
-from agent_audit.generated import ToolError
+from agent_audit.tools import ToolError
 
 
 IMAGE_ID = "sha256:" + "a" * 64
@@ -34,16 +34,6 @@ def spec(source=SOURCE):
 
 def events():
     return [{"id": "one", "timestamp": "2024-01-01T00:00:00Z", "user": "alice", "activity": "file", "fields": {}}]
-
-
-ALICE = {"id": "alice", "user": "alice"}
-
-
-def logged(event):
-    """An event as a log line: the episode id under ``episode``."""
-    event = dict(event)
-    event["episode"] = event.pop("user")
-    return event
 
 
 def output(**changes):
@@ -201,7 +191,7 @@ class GeneratedToolTests(unittest.TestCase):
                 with self.assertRaisesRegex(ToolError, "disabled"):
                     runner.check_available()
                 with self.assertRaisesRegex(ToolError, "disabled"):
-                    runner.execute(spec(), None, ALICE)
+                    runner.execute(spec(), None, "alice")
                 process.assert_not_called()
 
     def test_already_removed_container_does_not_latch_runner(self):
@@ -283,20 +273,22 @@ class GeneratedToolTests(unittest.TestCase):
     def test_evidence_records_runtime_provenance_caches_and_invalidates(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "events.jsonl"
-            path.write_text(json.dumps(logged(events()[0])) + "\n")
+            path.write_text(json.dumps(events()[0]) + "\n")
             with LogStore(":memory:") as store:
                 store.ingest(path)
                 runner = self.runner()
                 with patch("agent_audit.generated._run_process", side_effect=[(0, output(), b""), (0, b"", b""),
                                                                           (0, output(summary={"text": "2 events", "count": 2, "needs_attention": False}), b""), (0, b"", b"")]) as process:
-                    first = runner.execute(spec(), store, ALICE)
-                    cached = runner.execute(spec(), store, ALICE)
+                    first = runner.execute(spec(), store, "alice")
+                    cached = runner.execute(spec(), store, "alice")
                     self.assertEqual(first, cached)
                     self.assertEqual(process.call_count, 2)
-                    # The host injects the subject and the episode's extent; provenance never travels.
+                    # The host injects the subject and window; provenance never travels.
+                    # The whole-history window is half-open, so it ends just after
+                    # the last event rather than on it (a single event is inside).
                     sent = json.loads(process.call_args_list[0].args[1])
-                    self.assertEqual(sent["params"], {"subject": "alice", "records_extent": 1.0,
-                                                      "reference_extent": 0.0, "extent_unit": "episode"})
+                    self.assertEqual(sent["params"], {"subject": "alice", "records_extent": 1e-6 / 86400,
+                                                      "reference_extent": 0.0, "extent_unit": "day"})
                     self.assertEqual(sent["reference"], [])
                     self.assertNotIn("_source", sent["records"][0]["fields"])
                     self.assertEqual(first["window"], {"start": None, "end": None})
@@ -304,9 +296,9 @@ class GeneratedToolTests(unittest.TestCase):
                     self.assertEqual(provenance["input_event_count"], 1)
                     self.assertEqual(provenance["image_id"], IMAGE_ID)
                     self.assertEqual(len(provenance["source_sha256"]), 64)
-                    path.write_text(json.dumps(logged({**events()[0], "id": "two"})) + "\n")
+                    path.write_text(json.dumps({**events()[0], "id": "two"}) + "\n")
                     store.ingest(path)
-                    updated = runner.execute(spec(), store, ALICE)
+                    updated = runner.execute(spec(), store, "alice")
                     self.assertNotEqual(first["id"], updated["id"])
                     self.assertEqual(updated["summary"]["_execution"]["input_event_count"], 2)
                     self.assertEqual(runner.stats["cache_hits"], 1)
@@ -318,10 +310,10 @@ class GeneratedToolTests(unittest.TestCase):
             def fingerprint(self):
                 return "fake-dataset-fingerprint"
 
-            def count_events(self, user, activity_types=None):
-                return 10000
+            def history_span(self, user):
+                return ("2024-01-01T00:00:00.000000Z", "2024-01-01T00:00:00.000000Z")
 
-            def iter_events(self, user, activity_types=None):
+            def iter_events(self, user, activity_types=None, start=None, end=None):
                 for index in range(10000):
                     self.yielded += 1
                     yield {**events()[0], "id": str(index)}
@@ -329,40 +321,49 @@ class GeneratedToolTests(unittest.TestCase):
         store = LargeStore()
         with patch("agent_audit.generated._run_process") as process:
             with self.assertRaisesRegex(ToolError, "max_input_bytes"):
-                self.runner(max_input_bytes=1000).execute(spec(), store, ALICE)
+                self.runner(max_input_bytes=1000).execute(spec(), store, "alice")
             process.assert_not_called()
         self.assertLess(store.yielded, 10)
 
 
 class RecordsAndReferenceTests(unittest.TestCase):
-    """The host, not the tool, decides what an episode's tools read: all of it, and no reference."""
+    """The host, not the tool, decides what a subject's records are compared with."""
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         path = Path(temporary.name) / "events.jsonl"
-        rows = [("h1", "alice", "file"), ("h2", "alice", "http"), ("w1", "alice", "file"), ("b1", "bob", "file")]
-        path.write_text("".join(json.dumps({"id": i, "episode": e, "activity": a, "fields": {"path": "x"}}) + "\n"
-                                for i, e, a in rows))
+        rows = [("h1", "2024-01-01T12:00:00Z", "file"), ("h2", "2024-01-02T08:00:00Z", "http"),
+                ("w1", "2024-01-03T09:00:00Z", "file"), ("w2", "2024-01-03T23:59:00Z", "http"),
+                ("after", "2024-01-04T10:00:00Z", "file")]
+        path.write_text("".join(json.dumps({"id": i, "timestamp": t, "user": "alice", "activity": a,
+                                            "fields": {"path": "x"}}) + "\n" for i, t, a in rows))
         self.store = LogStore(":memory:")
         self.addCleanup(self.store.close)
         self.store.ingest(path)
 
-    def call(self, spec=None, params=None):
-        records, reference, params = tool_call(self.store, spec or {"source": SOURCE}, "alice", params)
-        return [r["id"] for r in records], reference, params
+    def call(self, start, end, spec=None, params=None):
+        records, reference, params = tool_call(self.store, spec or {"source": SOURCE}, "alice", start, end, params)
+        return [r["id"] for r in records], [r["id"] for r in reference], params
 
-    def test_an_episode_is_read_whole_with_no_reference(self):
-        records, reference, params = self.call(params={"gap": 5})
-        self.assertEqual((records, reference), (["h1", "h2", "w1"], []))
-        self.assertEqual(params, {"gap": 5, "subject": "alice", "records_extent": 1.0, "reference_extent": 0.0,
-                                  "extent_unit": "episode"})
-        records, _, _ = self.call(spec={"source": SOURCE, "activity_types": ["file"]})
-        self.assertEqual(records, ["h1", "w1"])
+    def test_the_reference_is_every_earlier_record_and_nothing_after(self):
+        records, reference, params = self.call("2024-01-03T00:00:00Z", "2024-01-04T00:00:00Z", params={"gap": 5})
+        self.assertEqual((records, reference), (["w1", "w2"], ["h1", "h2"]))
+        self.assertEqual(params, {"gap": 5, "subject": "alice", "records_extent": 1.0, "reference_extent": 1.5,
+                                  "extent_unit": "day"})
+        records, reference, _ = self.call("2024-01-03T00:00:00Z", "2024-01-04T00:00:00Z",
+                                          spec={"source": SOURCE, "activity_types": ["file"]})
+        self.assertEqual((records, reference), (["w1"], ["h1"]))
+
+    def test_a_subject_analysed_from_its_first_record_has_no_reference(self):
+        records, reference, params = self.call("2024-01-01T00:00:00Z", "2024-01-02T00:00:00Z")
+        self.assertEqual((records, reference, params["reference_extent"]), (["h1"], [], 0.0))
+        records, reference, params = self.call(None, None)
+        self.assertEqual((len(records), reference, params["reference_extent"]), (5, [], 0.0))
 
     def test_the_host_parameters_win_over_the_tools_own(self):
-        _, _, params = self.call(params={"reference_extent": 99, "subject": "x"})
-        self.assertEqual((params["subject"], params["reference_extent"]), ("alice", 0.0))
+        _, _, params = self.call("2024-01-03T00:00:00Z", None, params={"reference_extent": 99, "subject": "x"})
+        self.assertEqual((params["subject"], params["reference_extent"]), ("alice", 1.5))
 
 
 class ProcessBoundsTests(unittest.TestCase):

@@ -2,18 +2,20 @@
 
 Each dataset was curated for a different label, so each gets its own yes/no
 question aimed at exactly that label, and its own context for the Executors.
-The Decomposer and Tool Builder see neither: an episode's toolkit is built from
+The Decomposer and Tool Builder see neither: a dataset's toolkit is built from
 its sampled records alone, and the question reaches the Executors only once
-the episode has been measured.
+every episode has been measured. Answering four different questions well with
+four toolkits built without knowing them is the claim the suite tests.
 
 Every dataset holds single-agent traces. One episode is one subject: its
-messages, turns or spans become records in order. A converter is a pure
-function from the downloaded files to (records, labels, details). The records are complete: every value the agent's
+messages, turns or spans become records in order, with no reference records
+(``--episodes``). A converter is a pure function from the downloaded files to
+(records, labels, details). The records are complete: every value the agent's
 run produced is kept whole -- nothing is cut, summarized or left out for size --
 and what a converter does leave out is listed in its dataset's ``not_ingested``:
 the label, every field the dataset grades or explains the label with, and
 exporter or dataset-building metadata that is not part of the run.
-``agent-audit prepare`` (``datasets.py``) downloads the files and writes the result.
+``scripts/prepare_datasets.py`` downloads the files and writes the result.
 """
 from __future__ import annotations
 
@@ -67,7 +69,7 @@ def _record(episode: str, step: int, activity: str, fields: dict[str, Any],
             timestamp: str | None = None, record_id: str | None = None) -> dict[str, Any]:
     """One canonical record; every field is kept as the source wrote it, null values included."""
     return {"id": record_id or f"{episode}:{step:04d}", "timestamp": timestamp or _stamp(step),
-            "episode": episode, "activity": activity, "fields": {"step": step, **fields}}
+            "user": episode, "activity": activity, "fields": {"step": step, **fields}}
 
 
 def _load_json(path: Path):
@@ -534,7 +536,7 @@ SUITE = {dataset.name: dataset for dataset in (
             "leaves the issue's tests failing does not resolve it; the hidden tests are not in the records."),
         not_ingested=("target (the answer), eval_logs (the hidden-test run that decided it), and each turn's mask "
                       "and cutoff_date, which record how the dataset was assembled for training. The prepared pool "
-                      "is a random sample of the dataset's runs (agent-audit prepare --swe-agent-rows)."),
+                      "is a random sample of the dataset's runs (scripts/prepare_datasets.py --swe-agent-rows)."),
         convert=convert_swe_agent),
     Dataset(
         name="trail-swe", area="Trace errors", title="TRAIL, SWE-bench split",
@@ -564,10 +566,10 @@ SUITE = {dataset.name: dataset for dataset in (
 
 
 def write_prepared(name: str, conversion: Conversion, out: Path) -> Path:
-    """records.jsonl, labels.csv and dataset.json of one converted dataset in ``out``.
+    """records.jsonl, labels.csv and manifest.json of one converted dataset in ``out``.
 
-    The records pass the log store's own validation (keys, timestamps, unique
-    ids) before anything else is written.
+    The records pass the log store's own validation (canonical keys,
+    timestamps, unique ids) before anything else is written.
     """
     from . import __version__
     from .data import LogStore
@@ -578,14 +580,14 @@ def write_prepared(name: str, conversion: Conversion, out: Path) -> Path:
     with records_path.open("w", encoding="utf-8") as stream:
         for record in conversion.records:
             stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
-    missing = sorted(set(conversion.labels) - {record["episode"] for record in conversion.records})
+    missing = sorted(set(conversion.labels) - {record["user"] for record in conversion.records})
     if missing:
         raise SuiteError(f"{name}: {len(missing)} labelled episodes have no records, e.g. {missing[0]}")
     with LogStore(":memory:") as store:
         store.ingest(records_path)
     with (out / "labels.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["episode", "label"])
+        writer.writerow(["subject", "label"])
         writer.writerows(sorted(conversion.labels.items()))
     counts = Counter(conversion.labels.values())
     manifest = {
@@ -595,11 +597,12 @@ def write_prepared(name: str, conversion: Conversion, out: Path) -> Path:
         "episodes": len(conversion.labels), "yes": counts[YES], "no": counts[NO],
         "records": len(conversion.records),
         "activity_counts": dict(sorted(Counter(record["activity"] for record in conversion.records).items())),
-        "not_ingested": dataset.not_ingested, "details": conversion.details,
+        # The benchmark refuses a dataset prepared before records were kept whole.
+        "complete_records": True, "not_ingested": dataset.not_ingested, "details": conversion.details,
         "records_sha256": hashlib.sha256(records_path.read_bytes()).hexdigest(),
         "prepared_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "implementation": __version__}
-    (out / "dataset.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return out
 
 
@@ -613,16 +616,16 @@ def render_question(dataset: Dataset, details: dict[str, Any]) -> str:
 def markdown() -> str:
     """The suite's section of PROMPTS.md: each dataset's question and Executor context."""
     lines = ["## The suite: one question per dataset", "",
-             "`benchmark` asks each dataset's Executors (and the LLM judge) the question below, with the "
-             "context below. The Decomposer and Tool Builder never see either. Each episode is audited on its "
-             "own.", ""]
+             "`benchmark` asks each dataset's Executors the question below, with the context as "
+             "`--executor-context`. The Decomposer and Tool Builder never see either. Each subject is one "
+             "episode, measured on its own (`--episodes`).", ""]
     for dataset in SUITE.values():
         lines.extend([f"### {dataset.name}: {dataset.title} ({dataset.area})", "",
                       f"- Source: {dataset.source}", f"- Subject: {dataset.subject}",
                       f"- Label: {dataset.label}", f"- Not ingested: {dataset.not_ingested}", "", "Question:", "", "````text", dataset.question, "````",
                       "", "Context:", "", "````text", dataset.context, "````", ""])
         if dataset.name == "trail-swe":
-            lines.extend(["`{category}` is `prepare --trail-category`, by default the category annotated in closest "
+            lines.extend(["`{category}` is `--trail-category`, by default the category annotated in closest "
                           "to half of the traces, and `{definition}` is its entry here:", ""]
                          + [f"- {name}: {definition}" for name, definition in TRAIL_CATEGORIES.items()] + [""])
     return "\n".join(lines)

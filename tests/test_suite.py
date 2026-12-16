@@ -42,11 +42,11 @@ class LeakTests(unittest.TestCase):
                 # The fixtures plant SECRET-... in every field that must go.
                 self.assertFalse(any("SECRET" in text for text in texts), name)
                 self.assertTrue(conversion.labels)
-                self.assertEqual({record["episode"] for record in conversion.records}, set(conversion.labels))
+                self.assertEqual({record["user"] for record in conversion.records}, set(conversion.labels))
 
 
 def by_episode(conversion, episode):
-    return [record for record in conversion.records if record["episode"] == episode]
+    return [record for record in conversion.records if record["user"] == episode]
 
 
 def without_step(fields, *extra):
@@ -194,11 +194,12 @@ class PreparedTests(unittest.TestCase):
             for name, dataset in SUITE.items():
                 with self.subTest(dataset=name):
                     out = write_prepared(name, dataset.convert(FIXTURES / name), Path(folder) / name)
-                    manifest = json.loads((out / "dataset.json").read_text())
+                    manifest = json.loads((out / "manifest.json").read_text())
                     with (out / "labels.csv").open(newline="") as stream:
-                        labels = {row["episode"]: row["label"] for row in csv.DictReader(stream)}
+                        labels = {row["subject"]: row["label"] for row in csv.DictReader(stream)}
                     self.assertEqual((manifest["episodes"], manifest["yes"] + manifest["no"]), (len(labels),) * 2)
                     self.assertNotIn("{category}", manifest["question"])
+                    self.assertTrue(manifest["complete_records"])
                     self.assertEqual(manifest["not_ingested"], dataset.not_ingested)
                     with LogStore(":memory:") as store:
                         store.ingest(out / "records.jsonl")

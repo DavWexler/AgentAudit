@@ -9,14 +9,18 @@ detect users with abnormal behavior -- and its tools answer it; here the
 Decomposer and the Tool Builder see only sampled log records and are asked to
 measure behavior, so the same toolkit serves any question asked afterwards.
 
-The analysed unit is a *subject*: one agent episode, measured on its own with
-no reference records (the Decomposer and Tool Builder are told
-``"reference": "none"``). AgentAudit audits one episode per run, as it is used
-live. This module ends with every tool's evidence for the episode; ``pipeline``
-tabulates it and puts the operator's question to the Executors.
+The analysed unit is a *subject*: one user's log window (for example a
+user-day) measured against that user's complete history, or the user's whole
+history when no windows are given. With ``episodes`` every subject is one
+agent episode: its records are measured on their own, with no reference, and
+the subjects are compared only with each other. This module ends with every tool's evidence for every subject;
+``pipeline`` tabulates it and puts the operator's question to the Executors.
 """
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import fcntl
@@ -24,13 +28,17 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import threading
 import time
 from typing import Callable
 
 from . import __version__, aliases, jsonio, prompts, selection
-from .generated import EXTENT, HOST_PARAMS, ToolError
-from .provider import BudgetExceeded, OutputLimit, ProviderError
+from .data import DataError, _timestamp, after_timestamp
+from .generated import EPISODE_UNIT, EXTENT_UNIT, HOST_PARAMS, _days
+from .provider import BudgetExceeded, InvalidJSON, OutputLimit, ProviderError
 from .presentation import _elide_provenance, fit_request
+from .tools import ToolEngine, ToolError, field_paths, normalize_field_names, normalize_query
 
 
 class ValidationError(ValueError):
@@ -153,6 +161,17 @@ def sample_identifiers(samples) -> set[str]:
             found.update(_identity(record))
             walk(record.get("fields"))
     return found
+
+
+def _query_constants(query) -> list[str]:
+    """Every string constant a query compares against, for the sampled-identifier check."""
+    constants = []
+    for condition in query.get("filters", []) if isinstance(query, dict) else []:
+        value = condition.get("value") if isinstance(condition, dict) else None
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, str):
+                constants.append(item)
+    return constants
 
 
 def _names(text: str, value: str) -> bool:
@@ -330,9 +349,37 @@ def salvage_tasks(response, activities, max_tasks=24, forbidden=()):
     return kept, list(dropped.values())
 
 
-def normalize_subjects(store):
-    """The subjects to analyse: one per episode, each measured whole."""
-    return [{"id": user, "user": user} for user in store.subjects()]
+def normalize_subjects(store, subjects=None):
+    """Subjects to analyse: explicit windows, or one whole-history subject per user."""
+    users = store.subjects()
+    if subjects is None:
+        return [{"id": user, "user": user, "start": None, "end": None} for user in users]
+    if not isinstance(subjects, list) or not subjects:
+        raise ValidationError("subjects must be a nonempty list")
+    known, seen, result = set(users), set(), []
+    for subject in subjects:
+        _object(subject, "subject")
+        identifier = _text(subject.get("id"), "subject id", 200)
+        if identifier in seen:
+            raise ValidationError(f"duplicate subject id {identifier!r}")
+        seen.add(identifier)
+        user = _text(subject.get("user"), "subject user", 200)
+        if user not in known:
+            raise ValidationError(f"subject {identifier!r} names a user absent from the logs: {user!r}")
+        bounds = {}
+        for key in ("start", "end"):
+            value = subject.get(key)
+            if value is None:
+                bounds[key] = None
+                continue
+            try:
+                bounds[key] = _timestamp(value)
+            except DataError as error:
+                raise ValidationError(f"subject {identifier!r} {key}: {error}") from None
+        if bounds["start"] is not None and bounds["end"] is not None and bounds["start"] >= bounds["end"]:
+            raise ValidationError(f"subject {identifier!r} window must start before it ends")
+        result.append({"id": identifier, "user": user, **bounds})
+    return result
 
 
 @dataclass
@@ -340,8 +387,8 @@ class AnalysisConfig:
     """Settings for one run.
 
     The first group shapes decomposition and tool building and is part of the
-    toolkit cache key (``_toolkit_settings``). The debate settings only matter
-    once a question is put to the Executors.
+    toolkit cache key (``_toolkit_settings``). The debate and window settings
+    only matter once a question is put to the Executors.
     """
     seed: int = 42
     samples_per_activity: int = 3
@@ -351,14 +398,35 @@ class AnalysisConfig:
     response_repairs: int = 1
     max_debate_rounds: int = 3
     executors: int = 2
+    tool_mode: str = "query"
     max_evidence_events: int = 20
     max_tool_output_chars: int = 12000
+    # Window records are shown to the Executors only with
+    # --include-window-records. The paper's Executor reasons over the whole
+    # input window (Sec. VI). A
+    # CERT user-day is 100-200 records of which these bounds show three
+    # quarters or more (about 13K tokens per Executor request at 32K context,
+    # measured on real user-days); the tool-cited records always come first,
+    # so a PicoDomain host-day of tens of thousands of Zeek records still
+    # shows the evidence behind every finding.
+    max_window_events: int = 300
+    max_field_chars: int = 120
+    # One Zeek-style record projects to ten times a CERT one; the PicoDomain
+    # pilot's 60 records alone filled 43K characters and no Executor request
+    # fit a 32K context. Size bounds the count, not the other way round.
+    max_window_chars: int = 40000
+    # One subject per agent episode, with no reference records (AgentAudit's
+    # suite): tools measure each episode on its own, the extent unit is the
+    # episode, and the Decomposer and Tool Builder are told there is no
+    # reference. Off, a subject is a log window measured against its history.
+    episodes: bool = False
 
     def __post_init__(self):
         if type(self.seed) is not int:
             raise ValueError("seed must be an integer")
         for name in ("samples_per_activity", "decomposition_rounds", "max_tasks",
-                     "max_evidence_events", "max_tool_output_chars"):
+                     "max_evidence_events", "max_tool_output_chars", "max_window_events", "max_field_chars",
+                     "max_window_chars"):
             if type(getattr(self, name)) is not int or getattr(self, name) < 1:
                 raise ValueError(f"{name} must be a positive integer")
         for name in ("tool_repairs", "response_repairs", "max_debate_rounds"):
@@ -366,6 +434,44 @@ class AnalysisConfig:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if type(self.executors) is not int or self.executors not in (1, 2):
             raise ValueError("executors must be the integer 1 or 2")
+        if not isinstance(self.tool_mode, str) or self.tool_mode not in ("query", "python"):
+            raise ValueError("tool_mode must be query or python")
+        if type(self.episodes) is not bool:
+            raise ValueError("episodes must be a boolean")
+
+
+def project_record(event, max_field_chars, cited_by=None, provenance=("_source", "dataset_source")):
+    """A window record as the Executor reads it: no provenance, bounded strings.
+
+    Nested values that repeat a top-level value of the same record are dropped
+    (a Zeek record restates its timestamp, hosts and ports under ``zeek.id``),
+    so a verbose schema costs fewer of the characters the window may use.
+    ``cited_by`` names the tools whose evidence cites this record.
+    """
+    fields = event.get("fields", {})
+    repeated = {event.get("id"), event.get("timestamp"), event.get("user")}
+    if isinstance(fields, dict):
+        repeated.update(value for value in fields.values() if isinstance(value, (str, int, float)) and not isinstance(value, bool))
+
+    def bound(value, depth=0):
+        if isinstance(value, str):
+            return value if len(value) <= max_field_chars else value[:max_field_chars] + "..."
+        if isinstance(value, dict):
+            return {key: bound(item, depth + 1) for key, item in value.items()
+                    if key not in provenance and not (depth > 0 and _scalar(item) and item in repeated)}
+        if isinstance(value, list):
+            return [bound(item, depth + 1) for item in value[:20]]
+        return value
+
+    record = {"id": event["id"], "timestamp": event["timestamp"], "activity": event["activity"],
+              "fields": bound(fields) if isinstance(fields, dict) else fields}
+    if cited_by:
+        record["cited_by"] = list(cited_by)
+    return record
+
+
+def _scalar(value):
+    return isinstance(value, (str, int, float)) and not isinstance(value, bool)
 
 
 # Longest text value of a sampled record shown to the Decomposer and Tool
@@ -401,6 +507,82 @@ def shown_sample(event, max_chars):
     return cut(event)
 
 
+def select_window_events(events, limit, citations=()):
+    """Bound the shown window to ``limit`` records.
+
+    A window that fits is shown whole, as the paper's Executor sees its input
+    window. Otherwise the records the tools cite come first (they are the
+    evidence behind every finding), then the record immediately before and
+    after each of them (the device connect before a file write), and the rest
+    of the budget is spread evenly per activity type so every activity present
+    stays visible. ``citations`` holds one list of event IDs per evidence item
+    in the order the tool listed them; when they outnumber the budget they are
+    taken round-robin, so every tool's leading evidence is represented rather
+    than one tool's twenty records.
+    """
+    if len(events) <= limit:
+        return list(events), None
+    position = {event["id"]: index for index, event in enumerate(events)}
+    chosen = []
+    taken = set()
+
+    def take(index):
+        if 0 <= index < len(events) and index not in taken and len(chosen) < limit:
+            taken.add(index)
+            chosen.append(events[index])
+            return True
+        return False
+
+    lists = [[position[event_id] for event_id in ids if event_id in position] for ids in citations]
+    cited_positions = []
+    for rank in range(max((len(ids) for ids in lists), default=0)):
+        for ids in lists:
+            if rank < len(ids) and take(ids[rank]):
+                cited_positions.append(ids[rank])
+    cited_count = len(cited_positions)
+    adjacent_count = sum(take(index + step) for index in sorted(cited_positions) for step in (-1, 1))
+    rest = [event for index, event in enumerate(events) if index not in taken]
+    spread, quota, by_type = _spread_per_activity(rest, limit - len(chosen))
+    kept = sorted(chosen + spread, key=lambda event: (event["timestamp"], event["id"]))
+    shares = ", ".join(f"{activity}: {quota[activity]}/{len(items)}" for activity, items in sorted(by_type.items()))
+    note = (f"{len(kept)} of {len(events)} window records shown: {cited_count} cited by tools, "
+            f"{adjacent_count} adjacent to a cited record, {len(spread)} spread evenly per activity type "
+            f"({shares}). Tool evidence covers every record; omitted records are not evidence of absence.")
+    return kept, note
+
+
+def _spread_per_activity(events, limit):
+    """``limit`` records spread evenly over each activity type's own timeline.
+
+    Each activity type present keeps a share proportional to its count, at
+    least a few records, and the kept records are spread evenly over the
+    type's own timeline rather than taken from its start.
+    """
+    by_type = {}
+    for event in events:
+        by_type.setdefault(event["activity"], []).append(event)
+    if len(events) <= limit:
+        return list(events), {activity: len(items) for activity, items in by_type.items()}, by_type
+    minimum = min(5, limit // max(1, len(by_type)))
+    quota = {}
+    remaining = limit
+    for activity, items in sorted(by_type.items(), key=lambda pair: len(pair[1])):
+        share = max(minimum, round(limit * len(items) / len(events)))
+        quota[activity] = min(len(items), share, remaining)
+        remaining -= quota[activity]
+    kept = []
+    for activity, items in by_type.items():
+        take = quota[activity]
+        if take <= 0:
+            continue
+        if take >= len(items):
+            kept.extend(items)
+            continue
+        step = len(items) / take
+        kept.extend(items[int(index * step)] for index in range(take))
+    return kept, quota, by_type
+
+
 class PreparationPipeline:
     """Build and test the toolkit, then run it for every subject.
 
@@ -411,25 +593,112 @@ class PreparationPipeline:
 
     def __init__(self, backend, store, config: AnalysisConfig | None = None,
                  cache_dir: str | Path | None = None, python_runner=None,
-                 progress: Callable[[str], None] | None = None):
+                 progress: Callable[[str], None] | None = None,
+                 frozen_toolkit: str | Path | None = None, parallel_requests: int = 1):
+        """``parallel_requests`` analyses that many subjects at once (default one).
+
+        Concurrency changes scheduling only: every subject's own chain of tool
+        runs and model calls stays sequential, no request is altered, and the
+        results keep their subject order. It is deliberately not part of
+        ``AnalysisConfig``, so it enters neither the toolkit cache key nor a
+        resumed attempt's identity.
+        """
         self.backend, self.store = backend, store
         self.config = config or AnalysisConfig()
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.python_runner = python_runner
-        self.progress = progress or (lambda message: None)
+        if isinstance(parallel_requests, bool) or not isinstance(parallel_requests, int) or parallel_requests < 1:
+            raise ValidationError("parallel_requests must be a positive integer")
+        self.parallel_requests = parallel_requests
+        # Progress lines from concurrent subjects must not interleave mid-line.
+        # Re-entrant: the interrupt handler reports from the main thread, which
+        # may be inside a progress call of its own at that moment.
+        callback = progress or (lambda message: None)
+        progress_lock = threading.RLock()
+
+        def report(message):
+            with progress_lock:
+                callback(message)
+        self.progress = report
+        # Per-thread state: the phase an error is attributed to and,
+        # for a worker, the trace entries it collects for its own subject.
+        self._local = threading.local()
+        self._stop_event = None
+        self.engine = ToolEngine(store, max_evidence_events=self.config.max_evidence_events,
+                                 max_output_chars=self.config.max_tool_output_chars)
         self.tasks, self.tools, self.trace, self.tool_tests = [], [], [], []
         self.tool_failures = []
         self.decomposition = None
         self.tool_cache_hit = False
         self.cache_warnings = []
+        self.frozen_toolkit = Path(frozen_toolkit).expanduser().resolve() if frozen_toolkit is not None else None
+        self.frozen_toolkit_info = None
         self.toolkit_reuse = "none"
         self.tool_runtime = None
         self.interrupted = False
-        # The phase an error is attributed to.
         self.current_phase = None
         self._run_started = None
+        self._sample_fields = frozenset()
         self._forbidden = set()
         self.sample_presentation = []
+
+    @property
+    def current_phase(self):
+        return getattr(self._local, "phase", None)
+
+    @current_phase.setter
+    def current_phase(self, value):
+        self._local.phase = value
+
+    def _check_stop(self):
+        """Cooperative interrupt for worker threads, which receive no signal.
+
+        Raises the same KeyboardInterrupt the owner thread would see, so the
+        existing handlers record the subject as interrupted with its partial
+        evidence. Nothing is set for a sequential run.
+        """
+        if self._stop_event is not None and self._stop_event.is_set():
+            raise KeyboardInterrupt
+
+    @contextmanager
+    def _interruptible(self):
+        """Ctrl-C while worker threads run: stop, then abandon on a second one.
+
+        The first interrupt marks the run interrupted and lets every running
+        subject stop at its next tool run or model call (an unstreamed local call
+        cannot be cut short); the second raises immediately. The handler is
+        installed only on the main thread, where signals are delivered.
+        """
+        self._stop_event = threading.Event()
+        interrupts = 0
+        stop = self._stop_event
+
+        def handler(signum, frame):
+            nonlocal interrupts
+            interrupts += 1
+            if interrupts > 1:
+                raise KeyboardInterrupt
+            self.interrupted = True
+            stop.set()
+            self.progress("Interrupt received; queued subjects are skipped and running ones stop "
+                          "after their current model call (Ctrl-C again abandons them)")
+        previous = None
+        if threading.current_thread() is threading.main_thread():
+            previous = signal.signal(signal.SIGINT, handler)
+        try:
+            yield stop
+        finally:
+            if previous is not None:
+                signal.signal(signal.SIGINT, previous)
+            self._stop_event = None
+
+    def _with_trace_sink(self, function, sink, *args):
+        """Run ``function`` on this thread with its trace entries kept in ``sink``."""
+        self._local.trace = sink
+        try:
+            return function(*args)
+        finally:
+            self._local.trace = None
 
     def _elapsed(self):
         """Wall clock since run() started, for progress lines during long calls."""
@@ -449,8 +718,10 @@ class PreparationPipeline:
         left: a lenient check that keeps what a strict one would refuse whole.
         """
         self.current_phase = role
-        trace = self.trace
+        sink = getattr(self._local, "trace", None)
+        trace = self.trace if sink is None else sink
         for attempt in range(self.config.response_repairs + 1):
+            self._check_stop()
             named = payload.get("subject") if isinstance(payload.get("subject"), dict) else {}
             label = named.get("id") or payload.get("user")
             subject = f"{label}: " if label else ""
@@ -475,6 +746,16 @@ class PreparationPipeline:
                     entry["aliases"] = alias_map.as_dict()
                 response = self.backend.complete(role, system, presented)
                 entry["response"] = response
+            except InvalidJSON as error:
+                # Repaired like a reply that fails validation; there is no
+                # object to send back, so the feedback alone goes.
+                entry.update(valid=False, error_type="InvalidJSON", error=str(error), reply_excerpt=error.excerpt)
+                self.progress(f"{subject}{role}: {error}")
+                if attempt == self.config.response_repairs:
+                    raise
+                payload = {**{k: v for k, v in payload.items() if k != "previous_response"},
+                           "validation_feedback": f"{error} Reply with exactly one JSON object."}
+                continue
             except (ProviderError, KeyboardInterrupt) as error:
                 entry.update(valid=False, error_type=type(error).__name__, error=str(error))
                 self.progress(f"{subject}{role}: {type(error).__name__}: {error}")
@@ -503,27 +784,44 @@ class PreparationPipeline:
         raise AssertionError("unreachable")
 
     def _tool(self, spec, subject):
-        if self.python_runner is None:
-            raise ToolError("Tools run in the isolated Docker runner, and none was given")
-        return self.python_runner.execute(spec, self.store, subject)
+        if spec["kind"] == "python":
+            if self.python_runner is None:
+                raise ToolError("Python mode requires the isolated Docker runner")
+            return self.python_runner.execute(spec, self.store, subject)
+        return self.engine.execute(spec, subject["user"], subject["start"], subject["end"])
 
     def _validate_tool(self, spec, task):
         if not isinstance(spec, dict):
             raise ValidationError("tool must be an object")
         _identifier(spec.get("name"))
         _text(spec.get("description"), "tool description", 2000)
-        if spec.get("task_id") != task["id"] or spec.get("kind") != "python":
+        if spec.get("task_id") != task["id"] or spec.get("kind") != self.config.tool_mode:
             raise ValidationError("tool task_id or kind does not match request")
-        if self.python_runner is None:
-            raise ToolError("Tools run in the isolated Docker runner, and none was given")
-        spec = {**spec, "activity_types": spec.get("activity_types") or list(task["activity_types"])}
-        self.python_runner.validate(spec)
-        if not set(task["activity_types"]) <= set(spec["activity_types"]):
-            raise ValidationError("tool activity_types must include every activity type of its task")
-        mentioned = _mentioned(spec["source"], self._forbidden)
-        if mentioned:
-            raise ValidationError(f"tool source hard-codes sampled identifiers {mentioned[:5]}; "
-                                  "tools must work for any subject")
+        if spec["kind"] == "python":
+            if self.python_runner is None:
+                raise ToolError("Python mode requires the isolated Docker runner")
+            spec = {**spec, "activity_types": spec.get("activity_types") or list(task["activity_types"])}
+            self.python_runner.validate(spec)
+            if not set(task["activity_types"]) <= set(spec["activity_types"]):
+                raise ValidationError("tool activity_types must include every activity type of its task")
+            mentioned = _mentioned(spec["source"], self._forbidden)
+            if mentioned:
+                raise ValidationError(f"tool source hard-codes sampled identifiers {mentioned[:5]}; "
+                                      "tools must work for any subject")
+        else:
+            # Stored in the canonical spelling; a query naming no activity types is its task's.
+            spec = normalize_field_names(normalize_query(spec), self._sample_fields)
+            if isinstance(spec.get("query"), dict) and "activity_types" not in spec["query"]:
+                spec = {**spec, "query": {**spec["query"], "activity_types": list(task["activity_types"])}}
+            # Execute even when this user's result is empty: validates the full query.
+            first = self.store.subjects()[0]
+            self.engine.execute(spec, first)
+            if set(spec["query"].get("activity_types", [])) != set(task["activity_types"]):
+                raise ValidationError(f"query activity_types must be its task's: {sorted(task['activity_types'])}")
+            mentioned = _mentioned(" ".join(_query_constants(spec["query"])), self._forbidden)
+            if mentioned:
+                raise ValidationError(f"query filters hard-code sampled identifiers {mentioned[:5]}; "
+                                      "tools must work for any subject")
         return spec
 
     def _generation_identity(self):
@@ -540,19 +838,40 @@ class PreparationPipeline:
         self.cache_warnings.append(message)
         self.progress(message)
 
-    def _load_cached(self, cache_file):
-        """Load a complete validated toolkit from the cache, or report a miss.
+    def _load_cached(self, cache_file, *, frozen=False):
+        """Load a complete validated toolkit, with explicit frozen-mode failure.
 
         The local cache is a performance optimization, not an authority for
-        model output or evidence. Never publish partially loaded toolkit state.
+        model output or evidence. An explicitly frozen artifact is a research
+        input: a loading error must never trigger new tools from held-out data.
+        Never publish partially loaded toolkit state.
         """
         try:
             with cache_file.open("rb") as stream:
                 raw = stream.read(16 * 1024 * 1024 + 1)
             if len(raw) > 16 * 1024 * 1024:
                 raise ValidationError("toolkit cache exceeds 16 MiB")
+            if frozen:
+                self.frozen_toolkit_info["sha256"] = sha256(raw).hexdigest()
             cached = json.loads(raw.decode("utf-8"), **_CACHE_STRICT)
             tasks = validate_tasks(cached, self.store.activity_types(), self.config.max_tasks)
+            if frozen:
+                metadata = cached.get("metadata", {})
+                _object(metadata, "frozen toolkit metadata")
+                if "policy_hash" in metadata:
+                    # Toolkits from Audit-LLM and from Analysis-LLM before 0.2
+                    # were decomposed against a detection policy.
+                    self._cache_warning("The frozen toolkit was built from a policy, so its checks may "
+                                        "be oriented to that policy's question rather than question-agnostic.")
+                if self.config.tool_mode == "python":
+                    recorded_runtime = metadata.get("tool_runtime")
+                    if (not isinstance(recorded_runtime, dict)
+                            or not isinstance(recorded_runtime.get("image_id"), str)
+                            or not re.fullmatch(r"sha256:[0-9a-f]{64}", recorded_runtime["image_id"])):
+                        raise ValidationError("frozen Python toolkit requires its recorded Docker image_id")
+                    if (not isinstance(self.tool_runtime, dict)
+                            or recorded_runtime["image_id"] != self.tool_runtime.get("image_id")):
+                        raise ValidationError("frozen Python toolkit Docker image_id differs from the current runtime")
             specs = cached.get("tools")
             failures = cached.get("tool_failures", [])
             if (not isinstance(specs, list) or not isinstance(failures, list)
@@ -580,17 +899,27 @@ class PreparationPipeline:
                     tested[test["tool"]].add(test["invocation"])
                 else:
                     raise ValidationError("invalid cached invocation test")
-            if any(checks != {1, 2, 3, "review"} for checks in tested.values()):
+            if self.config.tool_mode == "python" and any(
+                    checks != {1, 2, 3, "review"} for checks in tested.values()):
                 raise ValidationError("cached toolkit lacks the three invocation checks and the accuracy review")
+            if self.config.tool_mode != "python" and any(
+                    not {1, 2, 3} <= checks for checks in tested.values()):
+                raise ValidationError("cached toolkit lacks all three invocation checks")
         except FileNotFoundError:
+            if frozen:
+                raise ValidationError("Requested frozen toolkit does not exist; no tools were regenerated.") from None
             return False
-        except (OSError, UnicodeError, ValueError, TypeError, KeyError, RecursionError):
+        except (OSError, UnicodeError, ValueError, TypeError, KeyError, RecursionError) as error:
+            if frozen:
+                raise ValidationError(f"Frozen toolkit is unreadable or invalid: {error}; no tools were regenerated.") from None
             self._cache_warning("Ignoring an unreadable or invalid toolkit cache; rebuilding tools.")
             return False
         self.tasks, self.tools, self.tool_tests, self.tool_failures = tasks, tools, tests, failures
         self.decomposition = cached.get("decomposition")
-        self.tool_cache_hit = True
-        self.toolkit_reuse = "cache"
+        self.tool_cache_hit = not frozen
+        self.toolkit_reuse = "frozen" if frozen else "cache"
+        if frozen:
+            self.frozen_toolkit_info["validated"] = True
         return True
 
     def _invocation_tests(self, spec, probes):
@@ -607,6 +936,8 @@ class PreparationPipeline:
         is repaired under a new name must not leave tests for a tool that no
         longer exists, which would make the saved toolkit unloadable.
         """
+        if self.parallel_requests > 1:
+            return self._concurrent_invocation_tests(spec, probes)
         return [self._invocation_test(spec, probes[invocation % len(probes)], invocation)
                 for invocation in range(3)]
 
@@ -621,7 +952,8 @@ class PreparationPipeline:
         is cut off at the output limit, the mistake is the tester's, not the
         tool's: the tool runs with its own defaults and the reviewer is told.
         """
-        records, reference, host = self.python_runner.collect(spec, self.store, subject["user"])
+        records, reference, host = self.python_runner.collect(spec, self.store, subject["user"],
+                                                              subject["start"], subject["end"])
         inputs = {"records": len(records), "reference": len(reference)}
 
         def validate_probe(response):
@@ -646,6 +978,39 @@ class PreparationPipeline:
         return {"tool": spec["name"], "kind": "invocation", "invocation": invocation + 1,
                 "status": "passed", "subject": subject["id"], "inputs": inputs, "params": params,
                 "expected": probe["expected"], "observed": observed}
+
+    def _concurrent_invocation_tests(self, spec, probes):
+        """The three invocations at once; they depend only on the tool and probe.
+
+        The trace keeps invocation order and every call made, and the failure
+        reported is the lowest invocation's, so the repair feedback matches
+        the sequential path. What differs: after one invocation fails, the
+        other two are still spent rather than never made.
+        """
+        self.current_phase = "test_invocation"
+        sinks = [[] for _ in range(3)]
+        with self._interruptible() as stop:
+            pool = ThreadPoolExecutor(max_workers=min(3, self.parallel_requests), thread_name_prefix="analysis-probe")
+            try:
+                futures = [pool.submit(self._with_trace_sink, self._invocation_test, sinks[invocation],
+                                       spec, probes[invocation % len(probes)], invocation)
+                           for invocation in range(3)]
+                wait(futures)
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            pool.shutdown(wait=True)
+            for sink in sinks:
+                self.trace.extend(sink)
+            tests = []
+            for future in futures:
+                error = future.exception()
+                if error is not None:
+                    raise error
+                tests.append(future.result())
+            if stop.is_set():
+                raise KeyboardInterrupt
+        return tests
 
     def _review_tests(self, spec, task, tests):
         """Paper III-C2: unit tests verify functionality AND accuracy.
@@ -682,7 +1047,8 @@ class PreparationPipeline:
 
     def decompose_payload(self, activities):
         """The Decomposer's first request, before ``fit_records`` adds the records."""
-        return {"max_tasks": self.config.max_tasks, "activity_types": activities, "reference": "none"}
+        return {"max_tasks": self.config.max_tasks, "activity_types": activities,
+                **({"reference": "none"} if self.config.episodes else {})}
 
     def rank_records(self, pool):
         """The records of ``pool`` (activity to records) in the order the Decomposer is shown them."""
@@ -761,9 +1127,9 @@ class PreparationPipeline:
         self.sample_presentation.append({"role": role, "task_id": label, "sample_field_chars": limit})
         return candidate
 
-    def prepare(self):
-        """Decompose, build and test the toolkit, and run every tool on the episode."""
-        subjects = normalize_subjects(self.store)
+    def prepare(self, subjects=None):
+        """Decompose, build and test the toolkit; ``subjects`` are the windows it must run on."""
+        subjects = normalize_subjects(self.store, subjects)
         self.tasks, self.tools, self.tool_tests, self.tool_failures = [], [], [], []
         self.decomposition = None
         self.tool_cache_hit = False
@@ -771,16 +1137,32 @@ class PreparationPipeline:
         self.sample_presentation = []
         self.toolkit_reuse = "none"
         self.tool_runtime = None
+        self.frozen_toolkit_info = ({"path": str(self.frozen_toolkit), "sha256": None, "validated": False}
+                                    if self.frozen_toolkit is not None else None)
         if not self.store.subjects():
             raise ValidationError("cannot analyse an empty log set")
-        if self.python_runner is None:
-            raise ToolError("Tools run in the isolated Docker runner, and none was given")
-        tool_runtime = self.tool_runtime = self.python_runner.check_available()
+        tool_runtime = None
+        if self.config.tool_mode == "python":
+            if self.python_runner is None:
+                raise ToolError("Python mode requires an isolated runner")
+            runner_episodes = getattr(self.python_runner, "episodes", False)
+            if type(runner_episodes) is bool and runner_episodes != self.config.episodes:
+                # The runner hands every tool its records and reference; one
+                # that splits them differently from the run would measure
+                # something other than what the prompts described.
+                raise ToolError("the Python runner and the analysis disagree about episodes")
+            tool_runtime = self.python_runner.check_available()
+        self.tool_runtime = tool_runtime
         # The Tool Builder reads a few records of each type, the Decomposer as many as fit.
         samples = self.store.sample_by_activity(self.config.samples_per_activity, self.config.seed)
         pool = self.store.sample_by_activity(SELECTION_POOL, self.config.seed)
         buckets = [*samples.values(), *pool.values()]
+        self._sample_fields = frozenset(field_paths([event for bucket in buckets for event in bucket]))
         self._forbidden = SampledIdentifiers(buckets, self.store)
+        if self.frozen_toolkit is not None:
+            self._load_cached(self.frozen_toolkit, frozen=True)
+            self.progress("Using explicitly frozen toolkit; decomposition and tool generation skipped.")
+            return
         identity = self._generation_identity()
         key = digest({"samples": samples, "pool": pool, "identity": identity,
                       "implementation": __version__, "config": self._toolkit_settings(),
@@ -793,7 +1175,7 @@ class PreparationPipeline:
         activities = self.store.activity_types()
         payload = self.decompose_payload(activities)
         ranked = self.rank_records(pool)
-        no_reference = {"reference": "none"}
+        no_reference = {"reference": "none"} if self.config.episodes else {}
 
         def strict(response):
             return validate_tasks(response, activities, self.config.max_tasks, self._forbidden), response, []
@@ -847,19 +1229,33 @@ class PreparationPipeline:
             for repair in range(self.config.tool_repairs + 1):
                 spec = None
                 try:
-                    system = prompts.BUILD_PYTHON
+                    system = prompts.BUILD_QUERY if self.config.tool_mode == "query" else prompts.BUILD_PYTHON
                     spec = self._ask("build_tool", system, self.fit_samples("build_tool", system, payload, task["id"]),
                                      lambda r: self._validate_tool(r, task))
                     if spec["name"] in {s["name"] for s in self.tools}:
                         raise ValidationError("tool names must be unique")
-                    # Paper III-C2: parameters entered by hand first (the
-                    # samples, with nothing to compare them with), then the
-                    # model's three invocations on the episode, then the
-                    # accuracy review.
-                    self.python_runner.run(spec, selected_samples, [], {
-                        **spec.get("params", {}), "subject": selected_samples[0]["user"], **EXTENT})
-                    tests = self._invocation_tests(spec, probes)
-                    tests.append(self._review_tests(spec, task, tests))
+                    if spec["kind"] == "python":
+                        # Paper III-C2: parameters entered by hand first (the
+                        # sample span), then the model's three invocations on
+                        # real subjects, then the accuracy review.
+                        # The samples are the records, with nothing to compare them with.
+                        stamps = sorted(event["timestamp"] for event in selected_samples)
+                        extent = ({"records_extent": 1.0, "extent_unit": EPISODE_UNIT} if self.config.episodes else
+                                  {"records_extent": _days(stamps[0], after_timestamp(stamps[-1])),
+                                   "extent_unit": EXTENT_UNIT})
+                        self.python_runner.run(spec, selected_samples, [], {
+                            **spec.get("params", {}), "subject": selected_samples[0]["user"],
+                            "reference_extent": 0.0, **extent})
+                        tests = self._invocation_tests(spec, probes)
+                        tests.append(self._review_tests(spec, task, tests))
+                    else:
+                        # Trusted interpreter tests live in tests/test_data_tools.py. Per-tool
+                        # invocations validate the schema across up to three actual subjects.
+                        tests = []
+                        for invocation in range(3):
+                            ev = self._tool(spec, probes[invocation % len(probes)])
+                            tests.append({"tool": spec["name"], "kind": "invocation", "invocation": invocation + 1,
+                                          "status": "passed", "evidence_id": ev["id"]})
                     for probe in probes:
                         # Every tool must run on real subjects before it is kept.
                         self._tool(spec, probe)
@@ -902,20 +1298,52 @@ class PreparationPipeline:
             except OSError:
                 self._cache_warning("Toolkit cache could not be saved; continuing with validated tools.")
 
+    def window_events(self, subject, evidence=None):
+        """The subject's own log records as shown to the Executors.
+
+        The whole window when it fits, as the paper's Executor sees its input
+        window. Otherwise bounded by count and by serialized size, with the
+        records cited by the tools' evidence shown first: the count is lowered
+        until the projection fits ``max_window_chars``, so a record-heavy
+        schema shows fewer records rather than an unfittable request.
+        """
+        events = self.store.events(subject["user"], None, subject["start"], subject["end"])
+        cited_by, citations = {}, []
+        for item in (evidence or {}).values():
+            ids = [event_id for event_id in item.get("event_ids", []) if isinstance(event_id, str)]
+            if ids and item.get("tool_name"):
+                citations.append(ids)
+                for event_id in ids:
+                    cited_by.setdefault(event_id, []).append(item["tool_name"])
+        limit = self.config.max_window_events
+        while True:
+            kept, note = select_window_events(events, limit, citations)
+            shown = [project_record(event, self.config.max_field_chars, cited_by.get(event["id"]))
+                     for event in kept]
+            size = len(jsonio.dumps(shown))
+            if size <= self.config.max_window_chars or limit <= 1:
+                break
+            limit = min(limit - 1, max(1, limit * self.config.max_window_chars // size))
+        note = note or f"All {len(events)} window records shown."
+        if limit < self.config.max_window_events:
+            note += f" The shown records are bounded to {self.config.max_window_chars} characters."
+        return shown, note, len(events)
+
     def _toolkit_settings(self):
         """Configuration that shapes decomposition and tool generation.
 
-        Executor-side settings (debate rounds) do not change a toolkit, so
-        changing them must not discard a built one.
+        Executor-side settings (debate rounds, window presentation) do not
+        change a toolkit, so changing them must not discard a built one.
         """
         names = ("seed", "samples_per_activity", "decomposition_rounds", "max_tasks", "tool_repairs",
-                 "response_repairs", "max_evidence_events", "max_tool_output_chars")
+                 "response_repairs", "tool_mode", "max_evidence_events", "max_tool_output_chars",
+                 "episodes")
         return {name: getattr(self.config, name) for name in names}
 
     def _skipped_evidence(self, spec, subject):
-        types = spec.get("activity_types") or []
+        types = spec.get("activity_types") or spec.get("query", {}).get("activity_types") or []
         item = {"tool_name": spec["name"], "task_id": spec["task_id"], "user": subject["user"],
-                "window": {"start": None, "end": None}, "skipped": True,
+                "window": {"start": subject["start"], "end": subject["end"]}, "skipped": True,
                 "summary": {"text": f"No {', '.join(types)} events in this window; check not performed "
                                     "(paper section V-D: checks without corresponding records are skipped)."},
                 "event_ids": [], "truncated": False}
@@ -924,14 +1352,14 @@ class PreparationPipeline:
     def _unbuilt_evidence(self, failure, subject):
         task = next((task for task in self.tasks if task["id"] == failure["task_id"]), {})
         item = {"tool_name": None, "task_id": failure["task_id"], "user": subject["user"],
-                "window": {"start": None, "end": None}, "skipped": True,
+                "window": {"start": subject["start"], "end": subject["end"]}, "skipped": True,
                 "summary": {"text": "No tool could be built for this check; check not performed. "
                                     f"Task: {task.get('description', failure['task_id'])}"},
                 "event_ids": [], "truncated": False}
         return {"id": digest(item), **item}
 
     def _collect_evidence(self, subject, evidence):
-        """Invoke every tool for the subject, skipping types absent from the episode.
+        """Invoke every tool for the subject, skipping types absent from the window.
 
         ``evidence`` belongs to the caller and is filled in place, so the items
         produced before a later tool fails or the run is interrupted are still
@@ -942,8 +1370,9 @@ class PreparationPipeline:
             evidence[item["id"]] = item
         for spec in self.tools:
             self.current_phase = f"tool:{spec['name']}"
-            types = spec.get("activity_types") or None
-            if self.store.count_events(subject["user"], types) == 0:
+            self._check_stop()
+            types = spec.get("activity_types") or spec.get("query", {}).get("activity_types") or None
+            if self.store.count_events(subject["user"], types, subject["start"], subject["end"]) == 0:
                 item = self._skipped_evidence(spec, subject)
             else:
                 item = self._tool(spec, subject)
@@ -972,7 +1401,8 @@ class PreparationPipeline:
     @staticmethod
     def _failed_result(subject, preparation_error):
         """The record of every subject when no toolkit could be prepared."""
-        return {"subject": subject["id"], "user": subject["user"], "window": {"start": None, "end": None},
+        return {"subject": subject["id"], "user": subject["user"],
+                "window": {"start": subject["start"], "end": subject["end"]},
                 "status": "incomplete", "checks": [], "evidence": [], "activity_counts": {},
                 "attention": [], **preparation_error}
 
@@ -1015,9 +1445,85 @@ class PreparationPipeline:
             self._checkpoint(checkpoint, results[-1], subject)
         return results, resumed
 
-    def run(self, checkpoint=None, completed=None):
+    def _run_parallel(self, subjects, completed, checkpoint, started):
+        """Up to ``parallel_requests`` subjects at once, in a worker pool.
+
+        Same decisions as the sequential loop: results keep subject order, each
+        is checkpointed as soon as it exists, nothing more starts once the run
+        is interrupted or the shared budget is exhausted, and the skipped
+        subjects get the same records. Each worker's trace entries are spliced
+        into the run trace by subject once every subject has finished, so the
+        trace reads as if the subjects had run one after another.
+        """
+        total = len(subjects)
+        results = [None] * total
+        resumed = 0
+        queue = deque()
+        for index, subject in enumerate(subjects, 1):
+            if subject["id"] in completed:
+                resumed += 1
+                results[index - 1] = completed[subject["id"]]
+                self.progress(f"[{index}/{total}] {subject['id']}: reusing checkpointed analysis")
+            else:
+                queue.append((index, subject))
+        traces = {}
+        in_flight = {}
+        finished = 0
+        budget_exhausted = False
+        loop_started = time.monotonic()
+        with self._interruptible() as stop:
+            pool = ThreadPoolExecutor(max_workers=self.parallel_requests, thread_name_prefix="analysis-subject")
+            try:
+                while queue or in_flight:
+                    if self.interrupted:
+                        # Set by the signal handler, or by a worker whose
+                        # backend raised the interrupt: stop the others too.
+                        stop.set()
+                    halted = self.interrupted or budget_exhausted
+                    while queue and not halted and len(in_flight) < self.parallel_requests:
+                        index, subject = queue.popleft()
+                        eta = ""
+                        if finished:
+                            # Throughput-based: a subject's own seconds include
+                            # the time it shared the model with its peers.
+                            remaining = len(queue) + len(in_flight) + 1
+                            eta = f", ~{_duration((time.monotonic() - loop_started) / finished * remaining)} remaining"
+                        self.progress(f"[{index}/{total}] Analysing {subject['id']} "
+                                      f"({_duration(time.monotonic() - started)} elapsed{eta})")
+                        traces[index] = []
+                        future = pool.submit(self._with_trace_sink, self.analyse_subject, traces[index], subject)
+                        in_flight[future] = (index, subject)
+                    while queue and halted:
+                        index, subject = queue.popleft()
+                        self.progress(f"[{index}/{total}] Analysing {subject['id']} "
+                                      f"({_duration(time.monotonic() - started)} elapsed)")
+                        results[index - 1] = self._skipped_result(subject, interrupted=self.interrupted)
+                        self._checkpoint(checkpoint, results[index - 1], subject)
+                    if not in_flight:
+                        break
+                    # Bounded wait, so an interrupt is acted on within a second.
+                    done, _ = wait(list(in_flight), timeout=1.0, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        index, subject = in_flight.pop(future)
+                        result = future.result()
+                        results[index - 1] = result
+                        finished += 1
+                        if result.get("error_type") == "BudgetExceeded" and not budget_exhausted:
+                            budget_exhausted = self._shared_budget_exhausted()
+                        self._checkpoint(checkpoint, result, subject)
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            pool.shutdown(wait=True)
+        for index in sorted(traces):
+            self.trace.extend(traces[index])
+        return results, resumed
+
+    def run(self, checkpoint=None, completed=None, subjects=None):
         """Prepare the toolkit and analyse every subject, checkpointing and resuming.
 
+        ``subjects`` lists explicit windows (``id``, ``user``, ``start``,
+        ``end``); by default every user is one subject over its whole history.
         ``checkpoint`` receives each subject's result as soon as it is produced,
         so a run killed outright -- not just interrupted -- keeps the subjects it
         finished. ``completed`` supplies results from an earlier attempt, keyed
@@ -1030,19 +1536,23 @@ class PreparationPipeline:
         self.current_phase = "preparation"
         preparation_error = None
         completed = completed or {}
-        subjects = normalize_subjects(self.store)
+        subjects = normalize_subjects(self.store, subjects)
         if completed and all(subject["id"] in completed for subject in subjects):
             self.progress(f"All {len(subjects)} subjects already analysed; skipping preparation.")
         else:
             try:
-                self.prepare()
+                self.prepare(subjects)
             except (ProviderError, ValidationError, ToolError, KeyboardInterrupt) as error:
                 self.interrupted = isinstance(error, KeyboardInterrupt)
                 preparation_error = {"error_type": "AnalysisInterrupted" if self.interrupted else type(error).__name__,
                                      "error_phase": self.current_phase or "preparation",
                                      "rationale": "Preparation interrupted." if self.interrupted else str(error)}
-        results, resumed = self._run_sequential(subjects, completed, checkpoint, started, preparation_error)
+        if self.parallel_requests > 1 and not preparation_error and not self.interrupted:
+            results, resumed = self._run_parallel(subjects, completed, checkpoint, started)
+        else:
+            results, resumed = self._run_sequential(subjects, completed, checkpoint, started, preparation_error)
         stats = self.backend.stats()
+        windowed = any(subject["start"] is not None or subject["end"] is not None for subject in subjects)
         manifest = {"implementation": __version__,
                     "paper": "arXiv:2408.08902v1 (Decomposer and Tool Builder generalized to measurement)",
                     "prompt_version": prompts.VERSION, "prompt_content_hash": prompts.content_hash(),
@@ -1051,7 +1561,7 @@ class PreparationPipeline:
                     "backend": type(self.backend).__name__, "model": getattr(self.backend, "model", None),
                     "data_summary": self.store.summary(), "tool_cache_hit": self.tool_cache_hit,
                     "cache_warnings": self.cache_warnings, "tool_runtime": self.tool_runtime,
-                    "toolkit_reuse": self.toolkit_reuse,
+                    "toolkit_reuse": self.toolkit_reuse, "frozen_toolkit": self.frozen_toolkit_info,
                     "decomposition": self.decomposition,
                     # How the sampled records were shown to the Decomposer and
                     # Tool Builder: whole (null) or cut to a length to fit.
@@ -1060,14 +1570,23 @@ class PreparationPipeline:
                     "usage_scope": ("This attempt only: resumed subjects were analysed by an earlier "
                                     "attempt whose calls and tokens are in its own report." if resumed
                                     else "Complete run."),
-                    "subjects": {"count": len(subjects), "unit": "agent episode"}}
+                    "subjects": {"count": len(subjects),
+                                 "unit": ("agent episode" if self.config.episodes else
+                                          "user log window" if windowed else "user complete history"),
+                                 "users": len({subject["user"] for subject in subjects})}}
+        manifest["parallel_requests"] = self.parallel_requests
         return {"manifest": manifest, "tasks": self.tasks, "tools": self.tools,
                 "tool_tests": self.tool_tests, "tool_failures": self.tool_failures,
                 "results": results, "trace": self.trace,
                 "usage": stats, "seconds": time.monotonic() - started,
-                "tool_usage": {"generated": self.python_runner.stats if self.python_runner else None},
+                "tool_usage": {"query_executions": self.engine.executions,
+                               "query_cache_hits": self.engine.cache_hits,
+                               "generated": self.python_runner.stats if self.python_runner else None},
                 "preparation_error": preparation_error,
-                "limitations": ["Evidence ID validation does not verify the truth of an LLM's interpretation."]
+                "limitations": ["A generalization of a method reconstruction; not a reproduction of "
+                                "published benchmark scores.",
+                                "Evidence ID validation does not verify the truth of an LLM's interpretation.",
+                                "No hierarchical RL policy is trained by this baseline."]
                                + [f"No tool could be built for {len(self.tool_failures)} of {len(self.tasks)} "
                                   "sub-tasks; those checks are reported as not performed: "
                                   + ", ".join(failure["task_id"] for failure in self.tool_failures)]

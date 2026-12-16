@@ -1,15 +1,7 @@
-"""Generated Python tools, executed in a resource-limited Docker container.
+"""Optional generated Python execution in a resource-limited Docker container.
 
-Every tool the Tool Builder writes is a function ``analyze(records, reference,
-params)``. It runs inside a throwaway container with no network, a read-only
-filesystem, dropped capabilities and memory/CPU/process limits. AST checks
-validate the interface only; they are not a Python sandbox. Source is never
-evaluated by the host interpreter: Docker is mandatory and fails closed.
-
-Each episode is measured on its own: ``records`` are the episode's records of
-the tool's activity types, ``reference`` is always empty, and ``params`` carries
-the host's ``subject``, ``records_extent`` (1), ``reference_extent`` (0) and
-``extent_unit`` ("episode"), as the Tool Builder prompt describes.
+AST checks validate the interface only. They are not a Python sandbox. Source is
+never evaluated by the host interpreter; Docker is mandatory and fails closed.
 """
 
 from __future__ import annotations
@@ -26,55 +18,77 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 
 from . import jsonio
-from .data import CANONICAL_KEYS, DataError, LogStore, _clean, _timestamp
-
-
-class ToolError(ValueError):
-    """Invalid tool specification, a failed tool run, or a result that cannot fit safely."""
-
+from .data import CANONICAL_KEYS, DataError, LogStore, _clean, _timestamp, after_timestamp
+from .tools import ToolError
 
 # Record-level provenance never reaches a generated tool: it repeats the same
 # path and digest on every event, which is up to 40% of a serialized history,
 # and it says where a record came from rather than what the subject did.
 PROVENANCE_FIELDS = ("_source", "dataset_source")
-# Host-injected parameters (paper Fig. 3: tools take the audited subject as
-# input). The host, not the tool, decides what an episode's records are
-# compared with and how much data each side covers, so neither a tool nor its
-# reviewer chooses the baseline, and the tool assumes nothing about the data.
+# Host-injected parameters (paper Fig. 3: tools take the audited user as input).
+# The host, not the tool, decides what a subject's records are compared with
+# and how much data each side covers, so neither a tool nor its reviewer
+# chooses the baseline, and the tool assumes nothing about the data's format.
 HOST_PARAMS = ("subject", "records_extent", "reference_extent", "extent_unit")
-# Each subject is one agent episode, measured on its own: its records cover one
-# episode and there is no reference.
-EXTENT = {"records_extent": 1.0, "reference_extent": 0.0, "extent_unit": "episode"}
+# The store's records carry timestamps, so extents are measured in days. A tool
+# reads the unit from extent_unit and is told nothing else about it.
+EXTENT_UNIT = "day"
+# With episodes each subject is one agent episode, measured on its own: its
+# records cover one episode and there is no reference. The timestamps of an
+# episode only order its steps, so days would measure nothing.
+EPISODE_UNIT = "episode"
 
 
-def tool_call(store: LogStore, spec: dict[str, Any], user: str, params: dict[str, Any] | None = None,
-              max_input_bytes: int | None = None) -> tuple[list, list, dict[str, Any]]:
-    """What a generated tool runs on for one episode: (records, reference, params).
+def _days(start: str, end: str) -> float:
+    """Length of [start, end) in days; zero when it is empty."""
+    parse = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return max(0.0, (parse(end) - parse(start)).total_seconds() / 86400)
 
-    The records are the episode's records of the tool's activity types; the
-    reference is empty. The host's parameters win over the tool's own. With
-    ``max_input_bytes`` the size is checked while collecting; the runner
-    revalidates the exact payload.
+
+def tool_call(store: LogStore, spec: dict[str, Any], user: str, start: str | None, end: str | None,
+              params: dict[str, Any] | None = None,
+              max_input_bytes: int | None = None, episodes: bool = False) -> tuple[list, list, dict[str, Any]]:
+    """What a generated tool runs on for one subject: (records, reference, params).
+
+    The records are the subject's records of the tool's activity types in
+    [start, end), the part analysed; the reference is the subject's records
+    before start, which that part is compared with. A bound left out is the
+    edge of the subject's records, so a subject analysed whole has no
+    reference and a reference_extent of 0. The host's parameters win over the
+    tool's own. With ``max_input_bytes`` the size is checked while collecting,
+    before an arbitrarily large reference is materialized; the runner
+    revalidates the exact payload. With ``episodes`` the subject is one
+    episode: the reference is always empty, and the records cover one episode.
     """
-    if store.count_events(user) == 0:
+    first, last = store.history_span(user)
+    start = _timestamp(start) if start else first
+    end = _timestamp(end) if end else (after_timestamp(last) if last is not None else None)
+    if start is None or end is None:
         raise ToolError(f"subject {user!r} has no records to measure")
-    params = {**(params or {}), "subject": user, **EXTENT}
+    reference_start = first if first is not None and first < start and not episodes else start
+    extent = ({"records_extent": 1.0, "reference_extent": 0.0, "extent_unit": EPISODE_UNIT} if episodes else
+              {"records_extent": _days(start, end), "reference_extent": _days(reference_start, start),
+               "extent_unit": EXTENT_UNIT})
+    params = {**(params or {}), "subject": user, **extent}
     types = spec.get("activity_types") or None
     size = len(_json({"source": spec["source"], "records": [], "reference": [], "params": params}).encode("utf-8"))
     if max_input_bytes is not None and size > max_input_bytes:
         raise ToolError("Generated tool input exceeds max_input_bytes")
-    records = []
-    for event in store.iter_events(user, types):
-        event = strip_provenance(event)
-        size += len(_json(event).encode("utf-8")) + 1
-        if max_input_bytes is not None and size > max_input_bytes:
-            raise ToolError("Generated tool input exceeds max_input_bytes")
-        records.append(event)
-    return records, [], params
+    parts: dict[str, list] = {"reference": [], "records": []}
+    sides = [("records", start, end)] if episodes else [("reference", None, start), ("records", start, end)]
+    for name, lower, upper in sides:
+        for event in store.iter_events(user, types, lower, upper):
+            event = strip_provenance(event)
+            size += len(_json(event).encode("utf-8")) + 1
+            if max_input_bytes is not None and size > max_input_bytes:
+                raise ToolError("Generated tool input exceeds max_input_bytes; the reference cannot fit")
+            parts[name].append(event)
+    return parts["records"], parts["reference"], params
 
 
 def strip_provenance(event: dict[str, Any]) -> dict[str, Any]:
@@ -82,6 +96,21 @@ def strip_provenance(event: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(fields, dict) or not any(name in fields for name in PROVENANCE_FIELDS):
         return event
     return {**event, "fields": {key: value for key, value in fields.items() if key not in PROVENANCE_FIELDS}}
+
+
+def subject_window(subject: Any) -> dict[str, Any]:
+    """Normalize a subject reference: a user string or a window dictionary."""
+    if isinstance(subject, str):
+        if not subject.strip():
+            raise ToolError("user must be nonempty text")
+        return {"id": subject, "user": subject, "start": None, "end": None}
+    if (not isinstance(subject, dict) or not isinstance(subject.get("user"), str) or not subject["user"].strip()
+            or not isinstance(subject.get("id"), str) or not subject["id"].strip()):
+        raise ToolError("subject must be a user string or an object with id and user")
+    for bound in ("start", "end"):
+        if subject.get(bound) is not None and not isinstance(subject[bound], str):
+            raise ToolError(f"subject {bound} must be a timestamp string or null")
+    return {"id": subject["id"], "user": subject["user"], "start": subject.get("start"), "end": subject.get("end")}
 
 
 # This fixed bootstrap, including exec(), is supplied only as an argument to
@@ -112,7 +141,8 @@ def _json(value: Any) -> str:
 
 def _run_process(argv: list[str], payload: bytes = b"", *, timeout: float = 20,
                  max_stdout: int = 76096, max_stderr: int = 16384,
-                 env: dict[str, str] | None = None) -> tuple[int, bytes, bytes]:
+                 env: dict[str, str] | None = None, cwd: str | None = None,
+                 user: int | None = None) -> tuple[int, bytes, bytes]:
     """Bound every pipe independently, including while stdin is still being sent.
 
     Call sites invoke only the trusted Docker CLI. Generated source is stdin
@@ -120,7 +150,9 @@ def _run_process(argv: list[str], payload: bytes = b"", *, timeout: float = 20,
     """
     try:
         process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, shell=False, env=env)
+                                   stderr=subprocess.PIPE, shell=False, env=env, cwd=cwd,
+                                   start_new_session=user is not None,
+                                   **({"user": user, "group": user, "extra_groups": []} if user is not None else {}))
     except OSError as exc:
         raise ToolError(f"Cannot start Docker CLI: {exc.strerror}") from exc
     stdout, stderr = bytearray(), bytearray()
@@ -194,7 +226,8 @@ class DockerPythonRunner:
 
     def __init__(self, image: str = "python:3.12-slim", timeout_seconds: float = 120,
                  max_output_chars: int = 12000, max_input_bytes: int = 256 * 1024 * 1024,
-                 max_evidence_events: int = 20, memory: str = "2g", cpus: str = "2"):
+                 max_evidence_events: int = 20, memory: str = "2g", cpus: str = "2",
+                 episodes: bool = False):
         if not isinstance(image, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:-]*(?:@sha256:[0-9a-f]{64})?", image):
             raise ToolError("image must be a Docker image name or digest")
         if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not 0 < timeout_seconds <= 3600:
@@ -211,6 +244,9 @@ class DockerPythonRunner:
         self.max_output_chars, self.max_input_bytes = max_output_chars, max_input_bytes
         self.max_evidence_events = max_evidence_events
         self.memory, self.cpus = memory, cpus
+        if type(episodes) is not bool:
+            raise ToolError("episodes must be a boolean")
+        self.episodes = episodes
         self.image_id: str | None = None
         self.docker_path: str | None = None
         self.docker_host: str | None = None
@@ -334,7 +370,7 @@ class DockerPythonRunner:
 
         def append(raw: bytes) -> None:
             if len(payload) + len(raw) > self.max_input_bytes:
-                raise ToolError("Generated tool input exceeds max_input_bytes; raise the bound deliberately")
+                raise ToolError("Generated tool input exceeds max_input_bytes; use query mode or a deliberately larger bound")
             payload.extend(raw)
 
         def append_json(value: Any) -> None:
@@ -470,21 +506,28 @@ class DockerPythonRunner:
                     self._cache.clear()
                 raise ToolError(self._blocked_reason) from cleanup_error
 
-    def collect(self, spec: dict[str, Any], store: LogStore, user: str,
+    def collect(self, spec: dict[str, Any], store: LogStore, user: str, start: str | None, end: str | None,
                 params: dict[str, Any] | None = None) -> tuple[list, list, dict[str, Any]]:
-        return tool_call(store, spec, user, params, self.max_input_bytes)
+        return tool_call(store, spec, user, start, end, params, self.max_input_bytes, self.episodes)
 
-    def execute(self, spec: dict[str, Any], store: LogStore, subject: dict[str, Any]) -> dict[str, Any]:
-        """Run a tool on one episode (``subject``: ``{"id", "user"}``); returns its evidence item."""
+    def execute(self, spec: dict[str, Any], store: LogStore, subject: Any) -> dict[str, Any]:
+        """Run a tool for one subject: its records, and the reference they are compared with.
+
+        ``subject`` is a user string (whole history) or ``{"id", "user",
+        "start", "end"}``. The tool receives both sets of records already
+        separated, with the extent of each (``tool_call``), so it can compare
+        the subject with its own baseline, as the paper's tools do, without
+        choosing that baseline.
+        """
         spec = self.validate(spec)
-        user = subject["user"]
+        window = subject_window(subject)
+        user = window["user"]
         self.check_available()
         fingerprint = store.fingerprint()
-        # The evidence id: a digest of everything the result depends on.
-        identity = {"data": fingerprint, "spec": spec, "user": user, "window": [None, None],
+        identity = {"data": fingerprint, "spec": spec, "user": user, "window": [window["start"], window["end"]],
                     "image_id": self.image_id, "docker_host": self.docker_host,
                     "max_output_chars": self.max_output_chars, "max_evidence_events": self.max_evidence_events,
-                    "max_input_bytes": self.max_input_bytes, "episodes": True}
+                    "max_input_bytes": self.max_input_bytes, "episodes": self.episodes}
         key = hashlib.sha256(_json(identity).encode()).hexdigest()
         with self._lock:
             if fingerprint != self._cache_fingerprint:
@@ -494,13 +537,14 @@ class DockerPythonRunner:
                 self._cache.move_to_end(key)
                 self.stats["cache_hits"] += 1
                 return copy.deepcopy(self._cache[key])
-        events, reference, params = self.collect(spec, store, user, spec.get("params", {}))
+        events, reference, params = self.collect(spec, store, user, window["start"], window["end"],
+                                                 spec.get("params", {}))
         result = self.run(spec, events, reference, params)
         summary = result["summary"]
         summary["_execution"] = {"source_sha256": hashlib.sha256(spec["source"].encode()).hexdigest(),
                                  "input_event_count": len(events) + len(reference), "image_id": self.image_id}
         evidence = {"id": key, "tool_name": spec["name"], "task_id": spec["task_id"], "user": user,
-                    "window": {"start": None, "end": None},
+                    "window": {"start": window["start"], "end": window["end"]},
                     "summary": summary, "event_ids": result["event_ids"], "truncated": result["truncated"]}
         while len(_json(evidence)) > self.max_output_chars and evidence["event_ids"]:
             evidence["event_ids"].pop()
@@ -512,3 +556,151 @@ class DockerPythonRunner:
             if len(self._cache) > 256:
                 self._cache.popitem(last=False)
         return evidence
+
+
+# ---- Docker-free sandbox ------------------------------------------------------
+#
+# For hosts that run inside a container and have no Docker (vast.ai's standard
+# instances). Every tool still runs in a fresh child interpreter that reads its
+# input on stdin and writes its result on stdout, with the same bootstrap, so a
+# tool sees exactly what it sees in Docker. What contains it instead of a
+# container:
+#
+# - ``python -I -S -B``: isolated mode, no site-packages (the python:3.12-slim
+#   image has none either, so a tool can import exactly the standard library);
+# - an empty temporary working directory, an empty environment;
+# - when the host runs as root, the uid and gid of ``nobody`` (65534), as in
+#   Docker (``--user 65534:65534``);
+# - resource limits: address space (the container's memory plus 1 GiB for the
+#   interpreter's virtual overhead), CPU seconds, file size 0 (no file can be
+#   written), 64 open files (``--ulimit nofile=64:64``), no core dumps;
+# - a Python audit hook installed before the tool's source is compiled, which
+#   refuses sockets, starting processes (fork, exec, spawn, system, Popen),
+#   loading native libraries (ctypes), and opening files for writing or
+#   changing the file system. Audit hooks cannot be removed from Python code.
+#
+# This is containment of a model's mistakes on benchmark data, not of an
+# attacker: unlike Docker there is no kernel namespace, so network isolation
+# rests on the audit hook. Use it only on a disposable machine that holds
+# nothing secret (a rented GPU instance), and Docker wherever it exists.
+
+_GUARD = r'''
+import sys
+
+def _guard(memory, cpu_seconds):
+    import resource
+    for name, value in (("RLIMIT_AS", memory), ("RLIMIT_CPU", cpu_seconds), ("RLIMIT_FSIZE", 0),
+                        ("RLIMIT_NOFILE", 64), ("RLIMIT_CORE", 0)):
+        try:
+            resource.setrlimit(getattr(resource, name), (value, value))
+        except (ValueError, OSError):
+            if not (name == "RLIMIT_AS" and sys.platform == "darwin"):   # macOS refuses it; tests only
+                raise
+    blocked = {
+        "socket.__new__", "socket.connect", "socket.bind", "socket.getaddrinfo", "socket.sendto",
+        "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty",
+        "os.kill", "os.killpg", "pty.spawn", "ctypes.dlopen", "ctypes.dlsym", "ctypes.cdata",
+        "os.remove", "os.rename", "os.rmdir", "os.mkdir", "os.chmod", "os.chown", "os.link", "os.symlink",
+        "os.truncate", "os.utime", "os.chroot", "shutil.rmtree", "shutil.move", "shutil.copyfile",
+        "urllib.Request", "http.client.connect", "ftplib.connect", "smtplib.connect", "webbrowser.open",
+    }
+
+    def hook(event, args):
+        if event in blocked:
+            raise PermissionError(f"sandbox: {event} is not permitted")
+        if event == "import" and args and args[0] in ("ctypes", "_ctypes"):
+            raise PermissionError("sandbox: native code is not permitted")
+        if event == "open":
+            mode, flags = (list(args) + [None, None, None])[1:3]
+            if (isinstance(mode, str) and any(ch in mode for ch in "wax+")) or (
+                    isinstance(flags, int) and flags & 0o3):
+                raise PermissionError("sandbox: writing files is not permitted")
+    sys.addaudithook(hook)
+
+_guard(%(memory)d, %(cpu)d)
+del _guard
+'''
+
+
+class ProcessPythonRunner(DockerPythonRunner):
+    """DockerPythonRunner's contract, run in a limited child interpreter instead of a container.
+
+    Selected with ``--tool-sandbox process``. Validation, inputs, the result
+    checks, the evidence and the result cache are DockerPythonRunner's own;
+    only where the bootstrap runs differs.
+    """
+
+    def __init__(self, *args, python: str | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.python = python or os.environ.get("AGENT_AUDIT_SANDBOX_PYTHON") or shutil.which("python3.12") \
+            or shutil.which("python3")
+        self.memory_bytes = self._bytes(self.memory) + (1 << 30)
+
+    def _source(self) -> str:
+        """The guard with this runner's limits, then Docker's own bootstrap."""
+        return _GUARD % {"memory": self.memory_bytes, "cpu": int(self.timeout_seconds) + 5} + _BOOTSTRAP
+
+    @staticmethod
+    def _bytes(quantity: str) -> int:
+        unit = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30}.get(quantity[-1:].lower(), 1)
+        return int(float(quantity.rstrip("kmgKMG")) * unit)
+
+    def _resolve_docker(self) -> dict[str, str]:
+        if self.image_id is not None:
+            return {"image": self.image, "image_id": self.image_id, "docker_host": self.docker_host}
+        if not self.python or not os.path.isfile(self.python):
+            raise ToolError("The process sandbox needs a Python 3 interpreter (AGENT_AUDIT_SANDBOX_PYTHON)")
+        code, stdout, _ = _run_process([self.python, "-I", "-S", "-c", "import sys; print(sys.version)"],
+                                       timeout=10, max_stdout=4096, max_stderr=4096, env={})
+        version = stdout.decode("utf-8", errors="replace").strip()
+        if code != 0 or not version.startswith("3."):
+            raise ToolError("The process sandbox's Python interpreter does not start")
+        identity = hashlib.sha256(f"{version}\n{self._source()}".encode()).hexdigest()
+        # The same shape as Docker's, so toolkit metadata and the frozen-toolkit check still apply.
+        self.image = "process:python-" + version.split()[0]
+        self.image_id = "sha256:" + identity
+        self.docker_path = self.python
+        self.docker_host = "process-sandbox"
+        self._docker_env = {}
+        return {"image": self.image, "image_id": self.image_id, "docker_host": self.docker_host}
+
+    def run(self, spec: dict[str, Any], records: list, reference: list, params: dict) -> dict[str, Any]:
+        self._ensure_usable()
+        spec = self.validate(spec)
+        payload, ids = self._payload(spec["source"], records, reference, params)
+        self.check_available()
+        started = time.monotonic()
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="agent-audit-tool-") as cwd:
+            drop = hasattr(os, "geteuid") and os.geteuid() == 0
+            if drop:
+                os.chmod(cwd, 0o755)
+            argv = [self.python, "-I", "-S", "-B", "-u", "-c", self._source()]
+            try:
+                code, stdout, stderr = _run_process(
+                    argv, payload, timeout=self.timeout_seconds, max_stdout=self.max_output_chars * 6 + 4096,
+                    max_stderr=16384, env={"LANG": "C.UTF-8"}, cwd=cwd,
+                    user=65534 if drop else None)
+            except ToolError as error:
+                raise ToolError(str(error).replace("Docker", "Sandboxed tool")) from None
+        if code != 0:
+            diagnostic = stderr.decode("utf-8", errors="replace")[-1500:]
+            raise ToolError(f"Generated tool container exited with status {code}: {diagnostic}")
+        result = self._result(stdout, ids)
+        with self._lock:
+            self.stats["executions"] += 1
+            self.stats["input_events"] += len(records) + len(reference)
+            self.stats["last_run"] = {"source_sha256": hashlib.sha256(spec["source"].encode()).hexdigest(),
+                                      "input_event_count": len(records) + len(reference),
+                                      "input_bytes": len(payload), "image_id": self.image_id,
+                                      "docker_host": self.docker_host, "seconds": time.monotonic() - started}
+        return result
+
+
+def python_runner(sandbox: str = "docker", **kwargs) -> DockerPythonRunner:
+    """The runner of generated tools: ``docker`` (a container) or ``process`` (no Docker needed)."""
+    if sandbox == "docker":
+        return DockerPythonRunner(**kwargs)
+    if sandbox == "process":
+        return ProcessPythonRunner(**kwargs)
+    raise ToolError("tool sandbox must be docker or process")
