@@ -580,12 +580,13 @@ and run:
 
 ```bash
 python3 -m agent_audit analyze --logs my_logs.jsonl --format jsonl --windows episodes.csv --episodes \
-  --tool-mode python --executor-mode "Did the agent run a destructive command?" \
+  --tool-mode python --tool-sandbox docker --executor-mode "Did the agent run a destructive command?" \
   --executor-context my_context.txt --model qwen3.5:27b-q8_0 --context 32768 --temperature 0 \
   --timeout 3600 --max-calls 2000 --output runs/my-audit
 ```
 
-This runs locally with Ollama and Docker. `--backend vllm --base-url http://127.0.0.1:8000/v1` uses a local
+This runs locally with Ollama and Docker (without `--tool-sandbox docker`, tools run in the paper's process
+sandbox, meant for disposable machines). `--backend vllm --base-url http://127.0.0.1:8000/v1` uses a local
 vLLM server instead. `./run.sh demo` shows the whole flow on `examples/` with a scripted model. To watch the
 audit as it runs, use [Pi](#live-in-pi).
 
@@ -614,11 +615,12 @@ login of its own.
    This pulls `qwen3.5:27b` on first use. Trust the project when Pi asks.
 4. In Pi, type `/audit`. Pick what to audit, type a yes/no question, and confirm.
 
-`/audit` can audit three kinds of input:
+`/audit` can audit four kinds of input:
 
 - **A benchmark episode.** These are the paper's 50 per dataset, after `./run.sh prepare`.
 - **The `examples/` fixture.**
 - **Your own JSONL logs.** This includes a Claude Code session: `./run.sh chat-episode` exports one as an episode.
+- **A chat** from claude.ai, ChatGPT or Claude Code (an export, a session file, or pasted text), converted by `pi/chat_import.py`.
 
 `/audit-ask` puts further questions to a finished run; only the Executors run again. `/audit-config` changes
 the model, the number of sub-tasks, the Executors and the other settings.
@@ -655,7 +657,8 @@ cloud/                    the vast.ai runner
 scripts/prepare_datasets.py   downloads (from pinned sources) and converts the datasets
 scripts/verify_reproduction.py   ./run.sh verify
 scripts/export_claude_code_session.py   ./run.sh chat-episode: a Claude Code transcript as one episode
-pi/                       the Pi guide (README.md) and agentaudit_bridge.py, which streams a run's steps as JSON
+pi/                       the Pi guide (README.md), agentaudit_bridge.py, which streams a run's steps as JSON,
+                          and chat_import.py, which turns a chat (export, session file or pasted text) into records
 .pi/extensions/agentaudit/   the Pi extension: /audit, /audit-ask, /audit-config, the dashboard and cards
 examples/                 a small synthetic log for the demo
 tests/                    unit and end-to-end tests (fixtures are synthetic)

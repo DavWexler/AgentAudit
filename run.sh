@@ -36,7 +36,8 @@ SUITE="r-judge tau-bench swe-agent trail-swe"
 PREPARED="$ROOT/.cache/datasets/prepared"
 # Local runs: the model and settings closest to the paper's cloud run (see README, "Local runs").
 LOCAL_MODEL="qwen3.5:27b-q8_0"
-LOCAL_SETTINGS=(--tool-mode python --context 32768 --timeout 3600 --max-calls 2000 --temperature 0)
+# Local runs keep generated tools in Docker (the CLI's default sandbox is the paper's process sandbox).
+LOCAL_SETTINGS=(--tool-mode python --tool-sandbox docker --context 32768 --timeout 3600 --max-calls 2000 --temperature 0)
 TOOL_IMAGE="python:3.12-slim"
 OLLAMA_URL="http://127.0.0.1:11434"
 
@@ -226,7 +227,8 @@ case "$COMMAND" in
     # The paper's settings first; any option given after the command overrides them (the last one wins).
     exec "$PYTHON" -m agent_audit benchmark --model "$LOCAL_MODEL" "${LOCAL_SETTINGS[@]}" --sample-size 50 "$@" ;;
   ablations)
-    exec "$PYTHON" Ablations/ablate.py run "$@" ;;
+    # Docker for the tools, as for the local benchmark; a later --extra-benchmark replaces this.
+    exec "$PYTHON" Ablations/ablate.py run --extra-benchmark "--tool-sandbox docker" "$@" ;;
   score) [ $# -gt 0 ] || die "score needs a run folder: ./run.sh score runs/<run>"
          case "$1" in -*) exec "$PYTHON" -m agent_audit score "$@" ;; *) run="$1"; shift; exec "$PYTHON" -m agent_audit score --run "$run" "$@" ;; esac ;;
   demo) exec "$PYTHON" -m agent_audit demo --windows examples/windows.csv \

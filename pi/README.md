@@ -170,6 +170,23 @@ For a model served by vLLM, LM Studio, llama.cpp or a hosted API, see
 
   The log format is in [Auditing your own agent logs](../README.md#auditing-your-own-agent-logs).
   Paths are relative to the repository's root.
+- **A chat: Claude, ChatGPT, Claude Code, or pasted text.** Audits one real conversation; the assistant is
+  the agent being audited. `pi/chat_import.py` turns the chat into records under `runs/chats/<chat>/`: one
+  record per user message, assistant reply, reasoning, tool call and tool result, plus a context file for the
+  Executors that explains those records. The chat comes from one of:
+  - **Pasted text.** Pi opens an editor; paste the whole chat. Each message must start on its own line with
+    its speaker: `User:` / `Assistant:` (also `Human:`, `Claude:`, `ChatGPT:`), or ChatGPT's own
+    `You said:` / `ChatGPT said:` headings. A shared link cannot be read directly: open it, copy the
+    conversation, and paste it.
+  - **A file.** A claude.ai or ChatGPT data export (the emailed `.zip`, or the `conversations.json` inside it),
+    a Claude Code session `.jsonl`, or a `.txt` transcript in the pasted format. An export holds every
+    conversation, so you pick one, newest first.
+  - **A Claude Code session on this machine.** The 30 most recent under `~/.claude/projects`.
+
+  Every message is kept, and every text whole, however long the chat: a longer chat only makes the run
+  longer. Claude Code's own notes to the model (`<system-reminder>` blocks and the like) are left out. In one
+  line: `/audit --chat ~/Downloads/export.zip --chat-conversation 3 --question "..." --yes`. Without Pi:
+  `python3 pi/chat_import.py SOURCE [--list] [--conversation N]` prints the files it wrote.
 
 **2. The question.**
 - You type a yes/no question for the Executors each time; there is no default.
@@ -264,11 +281,11 @@ defaults. It is not committed. Delete it, or pick "Reset all to defaults", to go
 | `--executors` | 2 | 1 or 2 Executors; with 2, they debate when they disagree | AgentAudit CLI and the paper's run |
 | `--debate-rounds` | 3 | the most debate rounds | AgentAudit CLI and the paper's run |
 | `--tool-mode` | `python` | `python` (generated Python tools, tested and reviewed) or `query` (declarative query tools, no Python) | the paper's run; the CLI's own default is `query` |
-| `--tool-sandbox` | `process` | where Python tools run: `process` (a restricted child interpreter with an audit hook) or `docker` (a locked-down `python:3.12-slim` container, no network) | the paper's run; the CLI's own default is `docker` |
+| `--tool-sandbox` | `process` | where Python tools run: `process` (a restricted child interpreter with an audit hook) or `docker` (a locked-down `python:3.12-slim` container, no network) | the paper's run and the CLI's default |
 | `--context` | 32768 | the model's context, in tokens | the paper's run |
 | `--max-calls` | 2000 | the model-call budget of a run | the paper's run; the CLI's 100 is too few for python tools with 24 tasks |
-| `--timeout` | 7200 | seconds per model call | the paper's run; the CLI's own default is 420 |
-| `--temperature` | 0 | sampling temperature | the paper's run; the CLI's own default is 0.2 |
+| `--timeout` | 7200 | seconds per model call | the paper's run and the CLI's default |
+| `--temperature` | 0 | sampling temperature | the paper's run and the CLI's default |
 | `--python` | `python3` | the Python that runs AgentAudit | |
 | `--reuse-cache` | false | with `true`, a repeated input reuses `.cache/toolkits` and skips decomposition and tool building. A fallback if the model is too slow on the day | |
 | `--dataset-context` | true | give the Executors the benchmark dataset's context | the benchmark |

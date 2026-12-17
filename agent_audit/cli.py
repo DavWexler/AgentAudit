@@ -274,7 +274,7 @@ def _runner(args):
     if args.tool_mode != "python":
         return None
     from .generated import python_runner
-    return python_runner(getattr(args, "tool_sandbox", "docker"), episodes=args.episodes)
+    return python_runner(getattr(args, "tool_sandbox", "process"), episodes=args.episodes)
 
 
 def _ingest(args, store):
@@ -512,7 +512,8 @@ def _model_arguments(parser):
     parser.add_argument("--max-output-tokens", type=int, default=4096,
                         help="Maximum generated tokens per response (reserved within context)")
     parser.add_argument("--context", type=int, default=16384)
-    parser.add_argument("--temperature", type=float, default=0.2)
+    parser.add_argument("--temperature", type=float, default=0.0,
+                        help="Sampling temperature (default 0, as in the cloud evaluation run)")
     parser.add_argument("--top-p", type=float, default=None, help="Nucleus sampling (default: the model's own)")
     parser.add_argument("--top-k", type=int, default=None, help="Top-k sampling (default: the model's own)")
     parser.add_argument("--min-p", type=float, default=None, help="Min-p sampling (default: the model's own)")
@@ -531,7 +532,8 @@ def _model_arguments(parser):
     parser.add_argument("--request-priority", type=int, default=None,
                         help="vllm backend: queue priority of this run's requests (lower first; the server needs "
                              "--scheduling-policy priority). Scheduling only")
-    parser.add_argument("--timeout", type=float, default=420, help="Per-request seconds")
+    parser.add_argument("--timeout", type=float, default=7200,
+                        help="Per-request seconds (default 7200, as in the cloud evaluation run)")
     parser.add_argument("--parallel-requests", type=int, default=1,
                         help="Subjects handled at once (default 1). Each subject's own calls stay "
                              "sequential; the Ollama server must run with OLLAMA_NUM_PARALLEL of at "
@@ -566,10 +568,10 @@ def _question_arguments(parser, demo=False, operator=True):
 def _preparation_arguments(parser):
     """How the toolkit is decomposed, built and run."""
     parser.add_argument("--tool-mode", choices=("query", "python"), default="query")
-    parser.add_argument("--tool-sandbox", choices=("docker", "process"), default="docker",
-                        help="where generated Python tools run: docker (a locked-down container; default) or "
-                             "process (a limited child interpreter with an audit hook, for hosts without Docker "
-                             "such as container-based GPU rentals; disposable machines only)")
+    parser.add_argument("--tool-sandbox", choices=("docker", "process"), default="process",
+                        help="where generated Python tools run: process (a limited child interpreter with an "
+                             "audit hook, as in the cloud evaluation run; default; disposable machines only) or "
+                             "docker (a locked-down container)")
     parser.add_argument("--cache-dir", type=Path, default=Path(".cache/toolkits"))
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-tasks", type=int, default=24)
