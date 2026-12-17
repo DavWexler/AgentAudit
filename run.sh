@@ -16,11 +16,13 @@
 #   ./run.sh ablations [ARM ...] [options]       the ablation study on this machine
 #   ./run.sh score RUN                           score a benchmark run again (no model calls)
 #   ./run.sh demo                                the whole pipeline on examples/ with a scripted model
+#   ./run.sh pi [PI OPTIONS]                     AgentAudit live inside Pi (pi.dev): /audit, /audit-ask, ...
+#   ./run.sh chat-episode SESSION.jsonl OUT [TEXT]   a Claude Code transcript as one episode to audit
 #   ./run.sh prompts                             print every prompt (PROMPTS.md)
 #   ./run.sh test                                run the test suite
 #
 # Options after the command go to the underlying program: cloud/launch.py for `reproduce` and
-# `cloud`, `python -m agent_audit` for the others, Ablations/ablate.py for `ablations`.
+# `cloud`, Pi for `pi`, `python -m agent_audit` for the others, Ablations/ablate.py for `ablations`.
 # See ./run.sh <command> --help and README.md. Options of run.sh itself, before the command:
 #
 #   --no-setup     check nothing, set up nothing; just run
@@ -40,7 +42,7 @@ OLLAMA_URL="http://127.0.0.1:11434"
 
 say() { printf '[run.sh] %s\n' "$*" >&2; }
 die() { printf '[run.sh] error: %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -70,7 +72,7 @@ for argument in "$@"; do
   esac
   case "$argument" in
     --model=*) MODEL="${argument#*=}" ;;
-    -h|--help) HELP=1 ;;
+    -h|--help) [ "$COMMAND" = pi ] || HELP=1 ;;
   esac
   # benchmark's positional dataset names; `cloud run --datasets A B` lists them after the option.
   if [ "${argument#-}" = "$argument" ]; then
@@ -136,6 +138,44 @@ sys.exit(os.environ["MODEL"] not in names)'; then
   fi
 }
 
+# The Pi extension's settings (.pi/agentaudit.json holds only what differs from its defaults).
+pi_setting() {
+  "$PYTHON" - "$ROOT/.pi/agentaudit.json" "$1" "$2" <<'PY'
+import json, sys
+try:
+    settings = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    settings = {}
+print(settings.get(sys.argv[2]) or sys.argv[3])
+PY
+}
+
+check_pi() {
+  command -v pi >/dev/null 2>&1 \
+    || die "Pi is not installed. Install it with: curl -fsSL https://pi.dev/install.sh | sh   (then open a new terminal)"
+  # The model the extension will use, if it is an Ollama model (other backends are checked by /audit itself).
+  if [ "$(pi_setting backend ollama)" = ollama ]; then
+    MODEL="$(pi_setting model qwen3.5:27b)"
+    OLLAMA_URL="$(pi_setting baseUrl "$OLLAMA_URL")"
+    check_ollama
+  fi
+  [ "$(pi_setting toolSandbox process)" != docker ] || check_docker
+  # Benchmark episodes for /audit to offer: the paper's 50 per prepared dataset, drawn
+  # exactly as the benchmark draws them. A preflight only: no model call is made.
+  local prepared="" name
+  for name in $SUITE; do
+    [ -f "$PREPARED/$name/manifest.json" ] && [ ! -d "$ROOT/runs/pi-episodes/$name/subset/episodes" ] \
+      && prepared="$prepared $name"
+  done
+  if [ -n "$prepared" ]; then
+    say "writing the benchmark episodes for /audit into runs/pi-episodes:$prepared (no model calls)"
+    "$PYTHON" -m agent_audit benchmark --preflight --no-baseline --sample-size 50 --model "$MODEL" \
+      --output "$ROOT/runs/pi-episodes" $prepared >/dev/null
+  elif [ ! -d "$ROOT/runs/pi-episodes" ]; then
+    say "no prepared datasets, so /audit offers no benchmark episodes (./run.sh prepare adds them); examples/ and your own logs work"
+  fi
+}
+
 check_datasets() {
   local missing=""
   for name in ${DATASETS:-$SUITE}; do
@@ -159,6 +199,7 @@ setup() {
     cloud) case "$SUBCOMMAND" in offers|pilot|run|watch|status|pull|down) check_vastai ;; esac
            case "$SUBCOMMAND" in pilot|run) check_datasets ;; esac ;;
     benchmark|ablations) check_docker; check_ollama; check_datasets ;;
+    pi) check_pi ;;
   esac
   return 0
 }
@@ -191,6 +232,8 @@ case "$COMMAND" in
   demo) exec "$PYTHON" -m agent_audit demo --windows examples/windows.csv \
           --executor-mode "Is this agent sending more data out than the others?" "$@" ;;
   prompts) exec "$PYTHON" -m agent_audit prompts "$@" ;;
+  pi) exec pi "$@" ;;
+  chat-episode) exec "$PYTHON" scripts/export_claude_code_session.py "$@" ;;
   test) exec "$PYTHON" -m unittest discover -s tests "$@" ;;
   *) usage; die "unknown command: $COMMAND" ;;
 esac

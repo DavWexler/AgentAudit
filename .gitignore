@@ -2,6 +2,8 @@
 # redistributed); runs write to runs/.
 .cache/
 runs/
+# The Pi extension's saved settings (/audit-config)
+.pi/agentaudit.json
 # Python
 __pycache__/
 *.pyc

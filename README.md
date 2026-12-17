@@ -17,7 +17,8 @@ adapted to agent episodes. This repository holds the exact code behind the paper
   runs everything, copies the results back, destroys the instances, and merges the results into one summary.
 
 `./run.sh prepare`, `./run.sh verify` and `./run.sh reproduce` repeat the paper's run end to end; see
-[Reproducing the paper](#reproducing-the-paper-vastai).
+[Reproducing the paper](#reproducing-the-paper-vastai). `./run.sh pi` runs AgentAudit live inside
+[Pi](https://pi.dev), on a model you install yourself; see [Live in Pi](#live-in-pi).
 
 ---
 
@@ -34,10 +35,11 @@ adapted to agent episodes. This repository holds the exact code behind the paper
 9. [Datasets](#datasets)
 10. [Outputs](#outputs)
 11. [Auditing your own agent logs](#auditing-your-own-agent-logs)
-12. [Repository layout](#repository-layout)
-13. [Tests](#tests)
-14. [Troubleshooting](#troubleshooting)
-15. [Limitations](#limitations)
+12. [Live in Pi](#live-in-pi)
+13. [Repository layout](#repository-layout)
+14. [Tests](#tests)
+15. [Troubleshooting](#troubleshooting)
+16. [Limitations](#limitations)
 
 ---
 
@@ -161,6 +163,10 @@ is never put in the instance's settings.
 
 **For local runs:** Docker (running, with `python:3.12-slim`) and [Ollama](https://ollama.com) with
 `qwen3.5:27b-q8_0` (~30 GB of GPU or unified memory). `./run.sh setup` checks both.
+
+**For the live run in Pi:** [Pi](https://pi.dev) 1.8.0+ and [Ollama](https://ollama.com) with `qwen3.5:27b`
+(~20 GB), or another model of your choice. Docker is needed only for `--tool-sandbox docker`. See
+[pi/README.md](pi/README.md#what-you-need).
 
 ## Reproducing the paper (vast.ai)
 
@@ -487,6 +493,8 @@ settings that are deliberately not ablated, with the reason for each.
 | `ablations [ARM ...]` | `Ablations/ablate.py run` locally |
 | `score RUN` | scores a benchmark folder again from what it saved, with no model calls (also works on `runs/cloud-<date>/benchmark`) |
 | `demo` | the whole pipeline on `examples/` with a scripted model (no model, no network) |
+| `pi [PI OPTIONS]` | starts Ollama and pulls the model if needed, writes the benchmark episodes to `runs/pi-episodes/`, then starts [Pi](https://pi.dev) with the `/audit` extension ([pi/README.md](pi/README.md)) |
+| `chat-episode SESSION.jsonl OUT [TEXT]` | `scripts/export_claude_code_session.py`: a Claude Code transcript as one episode (`OUT/records.jsonl`, `OUT/windows.csv`) |
 | `prompts` | prints every prompt (`PROMPTS.md`) |
 | `test` | the test suite |
 
@@ -578,7 +586,49 @@ python3 -m agent_audit analyze --logs my_logs.jsonl --format jsonl --windows epi
 ```
 
 This runs locally with Ollama and Docker. `--backend vllm --base-url http://127.0.0.1:8000/v1` uses a local
-vLLM server instead. `./run.sh demo` shows the whole flow on `examples/` with a scripted model.
+vLLM server instead. `./run.sh demo` shows the whole flow on `examples/` with a scripted model. To watch the
+audit as it runs, use [Pi](#live-in-pi).
+
+## Live in Pi
+
+[Pi](https://pi.dev) is a terminal coding agent. The extension in `.pi/extensions/agentaudit/` runs AgentAudit
+inside it and shows every step of the run as it happens:
+
+- the Decomposer's sub-tasks
+- the source of each generated tool, its tests and its review
+- each sandboxed tool run
+- the Executors, the debate and the verdict
+
+The audit is AgentAudit's own `analyze`, on a model you run yourself. Pi only shows it, and it needs no model or
+login of its own.
+
+1. Install Pi:
+   ```bash
+   curl -fsSL https://pi.dev/install.sh | sh
+   ```
+2. Install [Ollama](https://ollama.com/download).
+3. Start Pi from this folder:
+   ```bash
+   ./run.sh pi
+   ```
+   This pulls `qwen3.5:27b` on first use. Trust the project when Pi asks.
+4. In Pi, type `/audit`. Pick what to audit, type a yes/no question, and confirm.
+
+`/audit` can audit three kinds of input:
+
+- **A benchmark episode.** These are the paper's 50 per dataset, after `./run.sh prepare`.
+- **The `examples/` fixture.**
+- **Your own JSONL logs.** This includes a Claude Code session: `./run.sh chat-episode` exports one as an episode.
+
+`/audit-ask` puts further questions to a finished run; only the Executors run again. `/audit-config` changes
+the model, the number of sub-tasks, the Executors and the other settings.
+
+**[pi/README.md](pi/README.md) is the full guide.** It covers:
+
+- every command and setting, with its default;
+- how to install and use a model of your own: any Ollama model, a GGUF file, vLLM, or an OpenAI-compatible
+  server;
+- the exact steps of the first live run: a Claude Code session, audited with `qwen3.5:27b` and `--max-tasks 3`.
 
 ## Repository layout
 
@@ -604,6 +654,9 @@ cloud/                    the vast.ai runner
   fake_vllm.py            a scripted stand-in for vLLM (tests, dry runs)
 scripts/prepare_datasets.py   downloads (from pinned sources) and converts the datasets
 scripts/verify_reproduction.py   ./run.sh verify
+scripts/export_claude_code_session.py   ./run.sh chat-episode: a Claude Code transcript as one episode
+pi/                       the Pi guide (README.md) and agentaudit_bridge.py, which streams a run's steps as JSON
+.pi/extensions/agentaudit/   the Pi extension: /audit, /audit-ask, /audit-config, the dashboard and cards
 examples/                 a small synthetic log for the demo
 tests/                    unit and end-to-end tests (fixtures are synthetic)
 PROMPTS.md                every prompt and what each agent receives
@@ -637,6 +690,7 @@ instance runs them.
 | your machine slept while watching | the instances kept running; `./run.sh cloud watch --run runs/cloud-<date>` |
 | `warning: ... prepared records differ from the paper's` | the dataset's source changed since the paper; the run works, but its scores are not comparable |
 | local: Docker or Ollama errors | `./run.sh setup` says what is missing |
+| Pi: `/audit` is not a command | trust the project (`/trust` in Pi); more in [pi/README.md](pi/README.md#troubleshooting) |
 
 ## Limitations
 
