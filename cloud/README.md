@@ -39,7 +39,10 @@ ssh into `/workspace/hf_token` (readable by root only) and never into the instan
 `launch.py` only calls the `vastai` CLI (from `PATH`, or `$VASTAI`), and the CLI reads its own
 key file. The key never appears in this repository or on the command line. The prepared datasets
 must exist under `.cache/datasets/prepared/` (`./run.sh prepare`). The launcher warns when one differs from
-the paper's (`config.PAPER_RECORDS_SHA256`).
+the paper's (`config.PAPER_RECORDS_SHA256`); `./run.sh verify` checks the data, the episode draws, the
+jobs, the vLLM image and the model snapshots against `paper_run.json`, and `./run.sh reproduce` runs
+nothing unless all of them match. The weights are downloaded and served at the snapshots the paper's
+run used (`config.MODEL_REVISIONS`).
 
 ## Look at the market (free, rents nothing)
 

@@ -79,8 +79,9 @@ def vllm_command(model: str, port: int, args: list[str]) -> list[str]:
     if os.environ.get("AGENT_AUDIT_FAKE_VLLM"):
         # Dry runs and tests: the demo backend behind vLLM's API (cloud/fake_vllm.py).
         return [PY, str(HERE / "fake_vllm.py"), "--served-model-name", model, "--port", str(port)]
-    return ["vllm", "serve", config.MODELS[model], "--served-model-name", model, "--host", "127.0.0.1",
-            "--port", str(port), *args]
+    revision = config.MODEL_REVISIONS[model]
+    return ["vllm", "serve", config.MODELS[model], "--revision", revision, "--tokenizer-revision", revision,
+            "--served-model-name", model, "--host", "127.0.0.1", "--port", str(port), *args]
 
 
 def start_server(job: dict, gpu: int, model: str, port: int, args: list[str]) -> subprocess.Popen:

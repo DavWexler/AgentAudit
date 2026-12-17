@@ -127,7 +127,7 @@ def check_ssh_key() -> None:
     account = {" ".join(str(key.get("public_key", "")).split()[:2]) for key in listed if isinstance(key, dict)}
     local = {" ".join(path.read_text().split()[:2]) for path in (Path.home() / ".ssh").glob("*.pub")}
     if not account & local:
-        raise SystemExit("none of this Mac's SSH keys (~/.ssh/*.pub) is on your vast.ai account: add one with "
+        raise SystemExit("none of this machine's SSH keys (~/.ssh/*.pub) is on your vast.ai account: add one with "
                          "vastai create ssh-key \"$(cat ~/.ssh/id_ed25519.pub)\" (and ssh-add it if it has a "
                          "passphrase), then run this again; nothing rented")
 

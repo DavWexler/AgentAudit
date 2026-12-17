@@ -2,7 +2,7 @@
 """Download the suite's datasets and convert them for AgentAudit.
 
     python3 scripts/prepare_datasets.py [NAME ...] [--swe-agent-rows N]
-        [--trail-category CATEGORY] [--seed N] [--refresh]
+        [--trail-category CATEGORY] [--seed N] [--refresh] [--any-swe-agent-revision]
 
 NAME is one or more of the suite's datasets (default: all). Downloads go to
 .cache/datasets/raw/<name> and are kept, so a second run converts without
@@ -16,6 +16,8 @@ downloading again (--refresh downloads anew). The converted dataset goes to
 Sources: tau-bench, R-Judge and TRAIL come from their authors' GitHub
 repositories; SWE-agent rows from Hugging Face's dataset viewer API, which
 serves them as JSON, so nothing beyond the standard library is needed.
+GitHub files come from pinned commits and the SWE-agent rows from a pinned
+revision (COMMITS, SWE_AGENT_REVISION), the ones the paper used.
 SWE-agent has 80,036 runs; --swe-agent-rows of them (default 500) are fetched,
 one at a time at random offsets drawn with --seed. TRAIL's data must not be
 redistributed; it stays in this repository's git-ignored cache.
@@ -75,9 +77,22 @@ def download(url: str, target: Path, refresh: bool) -> None:
     partial.replace(target)
 
 
+# The commits the paper's data came from (each was its repository's main branch when the data was
+# downloaded on 2026-10-12, and still was on 2026-12-16). Fetching these, not the moving main
+# branch, keeps a rerun's records byte-identical to the paper's (see cloud/config.PAPER_RECORDS_SHA256).
+COMMITS = {
+    "sierra-research/tau-bench": "59a200c6d575d595120f1cb70fea53cef0632f6b",
+    "Lordog/R-Judge": "83ce301da3ad50dd8b397e772863f5411c3d3dc2",
+    "patronus-ai/trail-benchmark": "0ffbed9db859b4a66250dc783fa4dccf86869595",
+}
+# The Hugging Face revision of nebius/SWE-agent-trajectories the paper's 500 rows came from. The
+# dataset viewer serves only the latest revision, so preparation stops if the dataset has changed.
+SWE_AGENT_REVISION = "68195a1450865274106246d0d0296a1d6807b88e"
+
+
 def github_files(repo: str, prefixes: tuple[str, ...]) -> list[str]:
-    """Paths of the repository's main-branch files under any of ``prefixes``."""
-    tree = json.loads(fetch(f"https://api.github.com/repos/{repo}/git/trees/main?recursive=1"))
+    """Paths of the repository's files at the pinned commit under any of ``prefixes``."""
+    tree = json.loads(fetch(f"https://api.github.com/repos/{repo}/git/trees/{COMMITS[repo]}?recursive=1"))
     if tree.get("truncated"):
         raise SystemExit(f"prepare_datasets: the file list of {repo} is truncated")
     return sorted(entry["path"] for entry in tree["tree"]
@@ -85,7 +100,7 @@ def github_files(repo: str, prefixes: tuple[str, ...]) -> list[str]:
 
 
 def raw_url(repo: str, path: str) -> str:
-    return f"https://raw.githubusercontent.com/{repo}/main/{parse.quote(path)}"
+    return f"https://raw.githubusercontent.com/{repo}/{COMMITS[repo]}/{parse.quote(path)}"
 
 
 def download_tau_bench(raw: Path, args) -> None:
@@ -118,6 +133,11 @@ def download_swe_agent(raw: Path, args) -> None:
     cached from another selection are removed.
     """
     api = "https://datasets-server.huggingface.co/rows?dataset=nebius%2FSWE-agent-trajectories&config=default&split=train"
+    revision = json.loads(fetch("https://huggingface.co/api/datasets/nebius/SWE-agent-trajectories")).get("sha")
+    if revision != SWE_AGENT_REVISION and not args.any_revision:
+        raise SystemExit(f"prepare_datasets: nebius/SWE-agent-trajectories is at revision {revision}, not the "
+                         f"paper's {SWE_AGENT_REVISION}; its rows would differ from the paper's "
+                         "(--any-swe-agent-revision prepares them anyway)")
     total = json.loads(fetch(f"{api}&offset=0&length=1"))["num_rows_total"]
     offsets = sorted(random.Random(args.seed).sample(range(total), min(args.swe_agent_rows, total)))
     wanted = {raw / f"rows-{offset:06d}.json" for offset in offsets}
@@ -156,6 +176,8 @@ def parse_args(argv):
                              "closest to half of the traces)")
     parser.add_argument("--seed", type=int, default=42, help="seed for the SWE-agent row offsets")
     parser.add_argument("--refresh", action="store_true", help="download again even when files are cached")
+    parser.add_argument("--any-swe-agent-revision", dest="any_revision", action="store_true",
+                        help="prepare SWE-agent even if the dataset changed since the paper's revision")
     args = parser.parse_args(argv)
     unknown = sorted(set(args.names) - set(SUITE))
     if unknown:

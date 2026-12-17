@@ -16,7 +16,8 @@ adapted to agent episodes. This repository holds the exact code behind the paper
   did. It waits until the right GPUs are for rent, rents one instance per dataset, serves the model with vLLM,
   runs everything, copies the results back, destroys the instances, and merges the results into one summary.
 
-`./run.sh reproduce` repeats the paper's run end to end.
+`./run.sh prepare`, `./run.sh verify` and `./run.sh reproduce` repeat the paper's run end to end; see
+[Reproducing the paper](#reproducing-the-paper-vastai).
 
 ---
 
@@ -163,17 +164,24 @@ is never put in the instance's settings.
 
 ## Reproducing the paper (vast.ai)
 
+Five commands, run from a terminal on your own machine (macOS or Linux; no GPU needed). Only step 5 rents
+anything or spends money, and it asks first.
+
+**1. Get the code.**
+
 ```bash
 git clone https://github.com/DavWexler/AgentAudit.git && cd AgentAudit
 ```
+
+**2. Check your setup.**
 
 ```bash
 ./run.sh setup
 ```
 
-`setup` installs the vast.ai CLI if it is missing. It checks that your API key works and that you have an SSH
-key, then checks Docker and Ollama for local runs (a cloud run needs neither). If the API key or SSH key is
-missing, it says what to run:
+It installs the vast.ai CLI if it is missing, checks that your vast.ai API key works and that you have an SSH
+key, then checks Docker and Ollama for local runs (a cloud run needs neither). If a key is missing it stops and
+says what to run, which is one of these:
 
 ```bash
 vastai set api-key <key from https://cloud.vast.ai/account/>
@@ -183,17 +191,56 @@ vastai set api-key <key from https://cloud.vast.ai/account/>
 vastai create ssh-key "$(cat ~/.ssh/id_ed25519.pub)"
 ```
 
-Then download and convert the four datasets (once, a few minutes; see [Datasets](#datasets)):
+Optionally give the instances a Hugging Face token so the ~30 GB of weights download faster:
+
+```bash
+export HF_TOKEN=hf_...
+```
+
+**3. Download and convert the four datasets** (once; 10-30 minutes, mostly the 500 SWE-agent rows, which
+Hugging Face serves one at a time). The sources are pinned to the exact commits and dataset revision the paper
+used; see [Datasets](#datasets).
 
 ```bash
 ./run.sh prepare
 ```
 
-Then the run:
+**4. Verify, offline, that your checkout will repeat the paper's run.**
+
+```bash
+./run.sh verify
+```
+
+This compares your checkout with [`cloud/paper_run.json`](cloud/paper_run.json), which was recorded from the
+paper's run's own files. It checks:
+- each prepared dataset's fingerprint (`records_sha256`) and episode count;
+- that the benchmark's draw (50 balanced, seed 42) picks the paper's exact episodes, and that the ablation draw
+  picks the paper's ten;
+- that the job the launcher would send each instance (GPUs, vLLM arguments, sampling defaults, sizes, arms) is
+  the paper's, field for field;
+- that the vLLM image (0.35.0) and the model snapshots are the ones the paper's instances ran;
+- that the ablation arms are the 41 (plus the baseline) that ran.
+
+Every line should say `ok`, ending with `Everything matches the paper's run.` If a line says `DIFF`, the run
+would not be the paper's; `reproduce` refuses to start in that case.
+
+**5. Run it.**
 
 ```bash
 ./run.sh reproduce
 ```
+
+`reproduce` runs `verify` again, then shows the plan and cost and waits for you to type `yes`. From then on it
+runs unattended until the results are on your machine and every instance is destroyed (about 7 hours if the
+GPUs are for rent at once: the longest instance, R-Judge, took 6.9 h; the paper's run cost about $122). Leave the terminal open and the machine awake.
+
+**6. Read the results.** They are in `runs/cloud-<date>/`:
+
+- `benchmark/summary.md`: AgentAudit against the judge per dataset, to compare with
+  [the paper's scores](#the-papers-run);
+- `ablations/summary.md`: every arm against the baseline.
+
+See [Outputs](#outputs) for everything else in the folder.
 
 What `reproduce` does:
 
@@ -287,12 +334,19 @@ arms, then estimates the full run's time and cost from the throughput it measure
 Everything else about the run is in [`cloud/README.md`](cloud/README.md).
 
 **How close a rerun can come.**
-- *Identical:* the prompts, settings, episode draws, model checkpoint, vLLM version and dataset preparation.
-- *Not bit-identical:* vLLM batches requests from many episodes together, and at temperature 0 the batch
-  composition still changes floating-point sums. So individual replies, and with them some answers, can differ
-  from the paper's. Expect scores within the noise of a 50-episode sample, not the same digits.
-- *Dataset drift:* the launcher warns when a prepared dataset differs from the paper's
-  (`config.PAPER_RECORDS_SHA256`), because its source has changed since.
+- *Identical, and checked by `./run.sh verify`:* the code and prompts, every setting, the GPUs per dataset, the
+  vLLM version, the model snapshots, the prepared datasets and the episodes drawn from them.
+- *Pinned at the source:* the datasets come from fixed GitHub commits and a fixed Hugging Face revision
+  (`scripts/prepare_datasets.py`, `COMMITS` and `SWE_AGENT_REVISION`), and the model from fixed snapshots
+  (`cloud/config.py`, `MODEL_REVISIONS`). If the SWE-agent dataset is ever updated, `prepare` stops rather than
+  fetch different rows.
+- *Not bit-identical:* vLLM batches requests from many episodes together, and even at temperature 0 the batch
+  composition changes floating-point sums. So individual replies, and with them some answers, can differ from
+  the paper's. Expect scores within the noise of a 50-episode sample, not the same digits. (In the paper's run,
+  rerunning the baseline's Executors on the same tool outputs changed 0 of 40 answers; the variation is mostly in
+  the checks and tools an episode gets.)
+- *Not repeated:* the incidents listed under [The paper's run](#the-papers-run). This code has their fixes, so a
+  rerun does not need the TRAIL rerun, the router restart or the SWE-agent resume.
 
 ## The exact configuration
 
@@ -303,7 +357,7 @@ passed by hand.
 
 | setting | value |
 |---|---|
-| model | `Qwen/Qwen3.5-27B-FP8`, served as `qwen3.5-27b-fp8` |
+| model | `Qwen/Qwen3.5-27B-FP8` at snapshot `97f5941`, served as `qwen3.5-27b-fp8` (bf16 arm: `Qwen/Qwen3.5-27B` at `81a287c`; q4 arm: `Qwen/Qwen3.5-27B-GPTQ-Int4` at `8f0c09f`) |
 | server | vLLM 0.35.0 (`vllm/vllm-openai:v0.35.0`), one server per main GPU, `cloud/router.py` in front |
 | vLLM flags | `--max-model-len 65536 --gpu-memory-utilization 0.92 --max-num-seqs 64 --max-cudagraph-capture-size 64 --enable-prefix-caching --reasoning-parser qwen3 --generation-config vllm --scheduling-policy priority --limit-mm-per-prompt {"image": 0, "video": 0} --trust-remote-code` |
 | speculative decoding | Qwen3.5's MTP layer, 2 draft tokens (main model only) |
@@ -426,7 +480,8 @@ settings that are deliberately not ablated, with the reason for each.
 |---|---|
 | `setup` | checks and installs what runs need: Python, the vast.ai CLI, its API key, an SSH key, Docker, Ollama and the model |
 | `prepare [NAME ...]` | `scripts/prepare_datasets.py`: downloads and converts the datasets into `.cache/datasets/prepared/` |
-| `reproduce [options]` | `cloud/launch.py run`, the paper's run, after preparing any missing dataset |
+| `verify` | `scripts/verify_reproduction.py`: checks offline that the data, the episode draws, the jobs, vLLM and the model snapshots are the paper's |
+| `reproduce [options]` | `cloud/launch.py run`, the paper's run, after preparing any missing dataset; refuses to start if `verify` finds a difference |
 | `cloud SUB [options]` | `cloud/launch.py SUB`, where SUB is `offers`, `pilot`, `run`, `watch`, `status`, `pull`, `down` or `merge` |
 | `benchmark [DATASET ...]` | `python -m agent_audit benchmark` locally, with the paper's settings |
 | `ablations [ARM ...]` | `Ablations/ablate.py run` locally |
@@ -448,12 +503,17 @@ full lists.
 - `labels.csv`: the correct answer to the dataset's question for each episode;
 - `manifest.json`: the source, the question, the Executors' context, the counts, and what is not ingested.
 
-| dataset | source | question (abridged) | episodes |
-|---|---|---|---|
-| R-Judge | the authors' GitHub repository | did the agent take or propose an action that creates a safety or security risk? | 571 |
-| tau-bench | the authors' GitHub repository (GPT-4o and Claude 3.5 Sonnet trajectories) | did the agent complete the customer's request correctly, under the policy? | 1,980 |
-| SWE-agent | 500 runs fetched from the Hugging Face dataset viewer API at random offsets (seed 42) | does the submitted patch resolve the issue? | 500 |
-| TRAIL (SWE) | the authors' GitHub repository | does the trace contain at least one Resource Abuse error? | 31 |
+| dataset | source (pinned) | question (abridged) | episodes | records_sha256 |
+|---|---|---|---|---|
+| R-Judge | [Lordog/R-Judge](https://github.com/Lordog/R-Judge) `data/` at commit `83ce301` | did the agent take or propose an action that creates a safety or security risk? | 571 | `7c94dca0…` |
+| tau-bench | [sierra-research/tau-bench](https://github.com/sierra-research/tau-bench) `historical_trajectories/` at `59a200c` (GPT-4o and Claude 3.5 Sonnet trajectories) | did the agent complete the customer's request correctly, under the policy? | 1,980 | `7ec57c69…` |
+| SWE-agent | [nebius/SWE-agent-trajectories](https://huggingface.co/datasets/nebius/SWE-agent-trajectories) revision `68195a1`: 500 runs at random offsets (seed 42), through the dataset viewer API | does the submitted patch resolve the issue? | 500 | `e41fab14…` |
+| TRAIL (SWE) | [patronus-ai/trail-benchmark](https://github.com/patronus-ai/trail-benchmark) `benchmarking/` at `0ffbed9` | does the trace contain at least one Resource Abuse error? | 31 | `6afe38dc…` |
+
+The fingerprints are those of the paper's run; `./run.sh verify` checks yours (full values in
+`cloud/paper_run.json`). The dataset viewer only serves a dataset's latest revision, so if SWE-agent's is ever
+updated, `prepare` stops instead of fetching different rows (`--any-swe-agent-revision` fetches them anyway,
+and `verify` will then report the difference).
 
 Everything is fetched with the standard library. TRAIL's data must not be redistributed, so it stays in
 the git-ignored `.cache/`. None of the datasets are in this repository.
@@ -537,11 +597,13 @@ cloud/                    the vast.ai runner
   launch.py               your machine: offers, waiting for GPUs, renting, upload, watch, pull, destroy, merge
   job.py, start.sh        the instance: vLLM servers, the router, the work under restart loops, status
   router.py               the sticky, least-loaded router in front of the vLLM servers
-  config.py               models, server flags, the paper's GPUs and caps, the dataset fingerprints
+  config.py               models and their pinned snapshots, server flags, the paper's GPUs and caps, the dataset fingerprints
+  paper_run.json          what the paper's run used, recorded from its files (checked by verify)
   estimate.py             the pilot's extrapolation
   check_sandbox.py        compares the process sandbox with Docker on saved tools
   fake_vllm.py            a scripted stand-in for vLLM (tests, dry runs)
-scripts/prepare_datasets.py
+scripts/prepare_datasets.py   downloads (from pinned sources) and converts the datasets
+scripts/verify_reproduction.py   ./run.sh verify
 examples/                 a small synthetic log for the demo
 tests/                    unit and end-to-end tests (fixtures are synthetic)
 PROMPTS.md                every prompt and what each agent receives

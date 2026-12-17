@@ -14,6 +14,13 @@ MODELS = {
     "qwen3.5-27b-gptq-int4": "Qwen/Qwen3.5-27B-GPTQ-Int4",
     "qwen3.5-27b-bf16": "Qwen/Qwen3.5-27B",
 }
+# The exact checkpoints the paper's run downloaded (its download.log records each snapshot): the
+# download and `vllm serve` ask for these revisions, so a later upload to a repository changes nothing.
+MODEL_REVISIONS = {
+    "qwen3.5-27b-fp8": "97f5941bf617e31c5e237364a8602ce3f03a551a",
+    "qwen3.5-27b-gptq-int4": "8f0c09f227ae570e79617c6d9172b59df9c16081",
+    "qwen3.5-27b-bf16": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+}
 MAIN_MODEL = "qwen3.5-27b-fp8"
 # The study's Ollama names (Ablations/arms.py) -> what the cloud serves in their place.
 MODEL_MAP = {

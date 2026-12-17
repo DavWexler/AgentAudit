@@ -25,8 +25,9 @@ import config
 from huggingface_hub import snapshot_download
 for name in sys.argv[1:]:
     started = time.time()
-    path = snapshot_download(config.MODELS[name], allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model",
-                                                                  "*.jinja", "*.py", "*.tiktoken"])
+    path = snapshot_download(config.MODELS[name], revision=config.MODEL_REVISIONS[name],
+                             allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.py",
+                                             "*.tiktoken"])
     print(f"{name}: {path} in {time.time() - started:.0f} s", flush=True)
 PY
 }

@@ -17,7 +17,7 @@ FORBIDDEN = ("audit_llm", "analysis_llm")
 
 
 def sources():
-    return [*sorted((ROOT / "agent_audit").glob("*.py")), 
+    return [*sorted((ROOT / "agent_audit").glob("*.py")),
             *sorted((ROOT / "scripts").glob("*.py"))]
 
 

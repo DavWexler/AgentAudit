@@ -3,7 +3,8 @@
 #
 #   ./run.sh setup                       check Python, the vast.ai CLI and your SSH key (cloud), Docker and Ollama (local)
 #   ./run.sh prepare [NAME ...]          download and convert the paper's datasets (once)
-#   ./run.sh reproduce [options]         the paper's run on vast.ai: prepare, rent, run, pull, destroy, merge
+#   ./run.sh verify                      check (offline) that this checkout and its data repeat the paper's run
+#   ./run.sh reproduce [options]         the paper's run on vast.ai: prepare, verify, rent, run, pull, destroy, merge
 #
 #   ./run.sh cloud offers   [options]    what is for rent now (rents nothing)
 #   ./run.sh cloud pilot    [options]    1 GPU, 4 episodes of one dataset, a cost and time estimate
@@ -39,7 +40,7 @@ OLLAMA_URL="http://127.0.0.1:11434"
 
 say() { printf '[run.sh] %s\n' "$*" >&2; }
 die() { printf '[run.sh] error: %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -154,6 +155,7 @@ setup() {
       if (check_docker && check_ollama); then say "local: ready (Docker with $TOOL_IMAGE, Ollama with $MODEL)"
       else say "local: not ready (see above); only needed for local runs"; fi ;;
     reproduce) check_vastai; check_datasets ;;
+    verify) check_datasets ;;
     cloud) case "$SUBCOMMAND" in offers|pilot|run|watch|status|pull|down) check_vastai ;; esac
            case "$SUBCOMMAND" in pilot|run) check_datasets ;; esac ;;
     benchmark|ablations) check_docker; check_ollama; check_datasets ;;
@@ -170,7 +172,14 @@ if [ "$SETUP" = 1 ] && [ "$HELP" = 0 ]; then setup; else check_python; fi
 case "$COMMAND" in
   setup) ;;
   prepare) exec "$PYTHON" scripts/prepare_datasets.py "$@" ;;
-  reproduce) exec "$PYTHON" cloud/launch.py run "$@" ;;
+  verify) exec "$PYTHON" scripts/verify_reproduction.py ;;
+  reproduce)
+    # Nothing is rented unless the data, the draws and the job are the paper's.
+    if [ "$HELP" = 0 ]; then
+      "$PYTHON" scripts/verify_reproduction.py \
+        || die "this checkout would not repeat the paper's run (see above); ./run.sh cloud run runs it anyway"
+    fi
+    exec "$PYTHON" cloud/launch.py run "$@" ;;
   cloud) exec "$PYTHON" cloud/launch.py "$SUBCOMMAND" "$@" ;;
   benchmark)
     # The paper's settings first; any option given after the command overrides them (the last one wins).
