@@ -663,6 +663,7 @@ pi/                       the Pi guide (README.md), agentaudit_bridge.py, which 
 examples/                 a small synthetic log for the demo
 tests/                    unit and end-to-end tests (fixtures are synthetic)
 PROMPTS.md                every prompt and what each agent receives
+Research Paper/           AgentAudit_Presentation.pdf: the presentation, an overview of the paper
 ```
 
 `agent_audit` also keeps features from its predecessors that the paper's run does not use, such as
